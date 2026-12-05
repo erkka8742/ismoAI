@@ -1,0 +1,25 @@
+# Ismo Discord bot — requires Python 3.12 (py-cord voice needs the stdlib
+# `audioop` module, which was removed in Python 3.13).
+#
+# py-cord: Discord made the DAVE protocol (voice E2EE) mandatory after
+# ~March 2026; the voice gateway closes non-DAVE clients with code 4017.
+# Stable releases (incl. 2.8.1) can connect but can't RECEIVE DAVE audio —
+# that fix lives in unmerged PR #3159. Pinned to the PR commit known to work.
+# Switch back to a PyPI release once #3159 is merged.
+py-cord[voice] @ git+https://github.com/Pycord-Development/pycord@13a7e160a67a31900330e7fcaf321d54a8b7c9e3
+
+numpy                 # downmix/resample voice PCM before transcription
+python-dotenv
+
+# Speech-to-text (openai/gpt-transcribe) and reply picking
+# (~typesafe/jev-latest) both go through OpenRouter's HTTP API via
+# the standard library — no extra package. Requires OPENROUTER_API_KEY.
+
+# "soita ..." music: finds and streams YouTube audio (needs ffmpeg on PATH,
+# and Node or Deno for YouTube's JS challenges). Song picked by openai/gpt-6-luna
+# via OpenRouter (override with SONG_MODEL).
+yt-dlp[default]
+
+# Ship computer (ship_computer.py): Qwen Omni realtime over WebSocket when
+# DASHSCOPE_API_KEY + DASHSCOPE_WORKSPACE_ID are set, else openai/gpt-audio-mini via OpenRouter.
+websockets

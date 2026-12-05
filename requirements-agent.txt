@@ -1,0 +1,6 @@
+# Just the Void Crew agent (agent.py), e.g. on the Mac that runs the AI's game.
+# The Discord bot itself needs requirements.txt instead.
+python-dotenv
+# macOS: keyboard/mouse input (Quartz) and the front app check (AppKit).
+pyobjc-framework-Quartz; sys_platform == "darwin"
+pyobjc-framework-Cocoa; sys_platform == "darwin"
