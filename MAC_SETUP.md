@@ -8,7 +8,7 @@ moves that character. Voice commands go: Discord → bot (Windows) → agent (Ma
 Windows PC                         Mac
 ┌──────────────┐  "goto helm"   ┌──────────────┐  keys/mouse   ┌─────────────────┐
 │ ismo.py (bot)│ ─────────────► │  agent.py    │ ────────────► │ Void Crew (Wine) │
-└──────────────┘  LAN :8766     │              │ ◄──────────── │  + IsmoLink mod  │
+└──────────────┘ Tailscale:8766 │              │ ◄──────────── │  + IsmoLink mod  │
                                 └──────────────┘  telemetry    └─────────────────┘
                                                    localhost
 ```
@@ -74,23 +74,42 @@ The first run asks for permissions. Allow them for the app you run it from
 
 Restart the terminal app after granting Accessibility.
 
-## 3. Point the Windows bot at the Mac
+## 3. Connect the two computers with Tailscale
 
-On the Mac, find its address: System Settings → Wi-Fi/Network → *Details* → IP
-address, e.g. `192.168.1.20`.
+The PC and the Mac usually aren't on the same network (for example the PC on a
+phone's USB tethering and the Mac on the phone's Wi-Fi hotspot, which are separate
+networks). Tailscale gives both a private address that works across any networks and
+doesn't change when the phone or Wi-Fi does.
+
+1. Install Tailscale on both:
+   - **Windows:** `winget install --id Tailscale.Tailscale -e`, or https://tailscale.com/download/windows
+   - **Mac:** https://tailscale.com/download/mac (or the App Store)
+2. Sign in on both with the **same account**. Both now show in the Tailscale menu
+   with a `100.x.y.z` address.
+3. On the Mac, copy its address from the Tailscale menu bar icon (click the Mac's name
+   to copy it), or in a Mac terminal: `tailscale ip -4`.
+4. With the Mac's agent running (step 2), check from the Windows PC that it answers.
+   It should print JSON:
+   ```powershell
+   curl.exe http://100.x.y.z:8766/status
+   ```
 
 In the Windows PC's `.env` add:
 
 ```ini
-AGENT_URL=http://192.168.1.20:8766
+AGENT_URL=http://100.x.y.z:8766
 AGENT_TOKEN=pick-a-long-random-password
 ```
 
-(same token as on the Mac) and restart the bot. With `AGENT_URL` set the bot doesn't
-start its own agent: voice commands now move the **Mac's** character, not yours.
-Remove the line to go back.
+(the Mac's Tailscale address, same token as on the Mac) and restart the bot. With
+`AGENT_URL` set the bot doesn't start its own agent: voice commands now move the
+**Mac's** character, not yours. Remove the line to go back.
 
-Give the Mac a fixed IP (router's DHCP reservation) so this doesn't break when it changes.
+Tailscale must be running and signed in on both computers whenever the bot should
+control the Mac: turn on *Run at startup* / *Launch at login* in its settings on both.
+
+Without Tailscale, the Mac's ordinary IP (System Settings → Wi-Fi → *Details*) works
+only when both computers are on the same network.
 
 ## 4. First run
 
@@ -114,9 +133,10 @@ Mac adds to the Mac's copy; commit and pull to share between the computers.
 - **Camera doesn't turn** (calibration fails "hiiri ei kääntänyt kameraa"): Wine isn't
   passing the mouse deltas. In CrossOver/Whisky settings try toggling *mouse capture* /
   "Capture mouse in full screen", and run the game full screen.
-- **Bot says `agentti ei vastaa`**: wrong IP in `AGENT_URL`, Mac firewall blocked
-  Python, or the agent isn't running. From Windows:
-  `curl http://192.168.1.20:8766/status` should return JSON.
+- **Bot says `agentti ei vastaa`**: wrong IP in `AGENT_URL`, Tailscale not running or
+  signed out on one of the computers, Mac firewall blocked Python, or the agent isn't
+  running. From Windows: `curl.exe http://100.x.y.z:8766/status` should return JSON.
+  `tailscale ping <mac-name>` checks the Tailscale link itself.
 - **`wrong or missing AGENT_TOKEN`**: the token differs between the two `.env` files.
 - **No telemetry** (`ei telemetriaa`): the mod isn't loaded (check `LogOutput.log`, the
   `winhttp` override), or `AgentUrl` in its config is wrong.
