@@ -3,3 +3,13 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+voidcrew_mod/bin/
+voidcrew_mod/obj/
+ship_cache/
+.decompiled/
+# runtime files
+*.log
+bot.pid
+# per-machine agent state (mouse sensitivity, debug trace of the last walk)
+nav/calibration.json
+nav/nav_debug.jsonl
