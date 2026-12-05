@@ -1,19 +1,18 @@
 """Voice-controlled movement: "Ismo, liiku eteenpäin" presses keys in the game.
 
-Windows only. Keys go in with SendInput as hardware scan codes, which Unity
-games (Void Crew) read like a real keyboard. Input is only sent while the game
-window is in front (title contains MOVE_WINDOW), so a command never types
-"wwww" into some other program; alt-tabbing away mid-move releases the keys.
+Windows (SendInput scan codes) and macOS (Quartz events, for the game running
+under Wine via CrossOver/Whisky). Input is only sent while the game is in front,
+so a command never types "wwww" into some other program; switching away
+mid-move releases the keys.
 
-The bot must run on the same PC as the game (it already does for the mod link).
+Runs on the computer whose game it controls (inside the agent).
 
 Env:
-  MOVE_WINDOW      window title to require in front (default "Void Crew";
-                   empty = send to whatever window is in front)
+  MOVE_WINDOW      window title / app name to require in front (default "Void Crew";
+                   on a Mac also "wine"; several with "|"; empty = any window)
   MOVE_SECONDS     how long one "liiku" holds the key (default 1.0)
   MOVE_MAX_S       cap for "liiku eteenpäin 5 sekuntia" (default 10)
-  TURN_PIXELS_90   mouse movement for a 90° turn; depends on your in-game
-                   mouse sensitivity, tune it (default 600)
+  TURN_PIXELS_90   mouse movement for a 90° turn in manual "käänny" commands (default 600)
 """
 import os
 import re
@@ -29,10 +28,6 @@ TURN_PIXELS_90 = int(os.environ.get("TURN_PIXELS_90", "600"))
 
 # --- What was said -> what to press -------------------------------------------
 
-# Scan codes (set 1), not virtual keys: games read the physical key.
-SC_W, SC_A, SC_S, SC_D = 0x11, 0x1E, 0x1F, 0x20
-SC_SPACE, SC_LSHIFT = 0x39, 0x2A
-
 _WALK = re.compile(r"\b(liik\w*|men\w*|mee|kävel\w*|kävel|siirr\w*|siirry|astu\w*|kulje\w*|juoks\w*|juokse|juoskaa)\b")
 _RUN = re.compile(r"\b(juoks\w*|juokse|juoskaa)\b")
 _TURN = re.compile(r"\b(käänn\w*|käänny|käänty\w*|kääntyy)\b")
@@ -40,10 +35,10 @@ _JUMP = re.compile(r"\b(hypp\w*|hyppää|hyppy)\b")
 _STOP = re.compile(r"\b(seis|pysähdy\w*|pysähty\w*|pysäytä|stop|stoppaa)\b")
 
 _DIRS = [
-    (re.compile(r"\b(eteen\w*|suoraan)\b"), SC_W, "eteenpäin"),
-    (re.compile(r"\b(taak\w*|taaksepäin|peruuta\w*|peruu\w*)\b"), SC_S, "taaksepäin"),
-    (re.compile(r"\b(vase\w*|vasemmal\w*)\b"), SC_A, "vasemmalle"),
-    (re.compile(r"\b(oike\w*|oikeal\w*|oikeel\w*)\b"), SC_D, "oikealle"),
+    (re.compile(r"\b(eteen\w*|suoraan)\b"), "w", "eteenpäin"),
+    (re.compile(r"\b(taak\w*|taaksepäin|peruuta\w*|peruu\w*)\b"), "s", "taaksepäin"),
+    (re.compile(r"\b(vase\w*|vasemmal\w*)\b"), "a", "vasemmalle"),
+    (re.compile(r"\b(oike\w*|oikeal\w*|oikeel\w*)\b"), "d", "oikealle"),
 ]
 _AROUND = re.compile(r"\b(ympäri|ympäriinsä|takaisin)\b")
 
@@ -159,11 +154,17 @@ def parse(text_clean):
         return {"kind": "jump"}
     return None
 
-# --- Sending input (Win32 SendInput) ------------------------------------------
+# --- Sending input: one backend per OS ----------------------------------------
+#
+# Both expose: _press(names, up), _mouse_move(dx, dy), _front_title() and
+# _held(names). Keys are named ("w", "shift", "f"...), mapped per OS.
 
 _IS_WINDOWS = sys.platform == "win32"
+_IS_MAC = sys.platform == "darwin"
+KEY_NAMES = ("w", "a", "s", "d", "space", "shift", "e", "f", "r", "q", "ctrl", "tab")
 
 if _IS_WINDOWS:
+    # SendInput with hardware scan codes, which Unity reads like a real keyboard.
     from ctypes import wintypes
 
     INPUT_MOUSE, INPUT_KEYBOARD = 0, 1
@@ -196,41 +197,129 @@ if _IS_WINDOWS:
     _user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
     _user32.GetAsyncKeyState.restype = ctypes.c_short
 
+    # Scan codes (set 1) for sending; virtual keys for reading what the user holds.
+    _SCAN = {"w": 0x11, "a": 0x1E, "s": 0x1F, "d": 0x20, "space": 0x39, "shift": 0x2A,
+             "e": 0x12, "f": 0x21, "r": 0x13, "q": 0x10, "ctrl": 0x1D, "tab": 0x0F}
+    _VK = {"w": 0x57, "a": 0x41, "s": 0x53, "d": 0x44, "space": 0x20, "shift": 0xA0,
+           "e": 0x45, "f": 0x46, "r": 0x52, "q": 0x51, "ctrl": 0xA2, "tab": 0x09,
+           "lmb": 0x01, "rmb": 0x02}
 
-def _send(*inputs):
-    arr = (INPUT * len(inputs))(*inputs)
-    _user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+    def _send(*inputs):
+        arr = (INPUT * len(inputs))(*inputs)
+        _user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
 
+    def _press(names, up=False):
+        flags = KEYEVENTF_SCANCODE | (KEYEVENTF_KEYUP if up else 0)
+        _send(*[INPUT(type=INPUT_KEYBOARD, u=_INPUTUNION(ki=KEYBDINPUT(0, _SCAN[n], flags, 0, 0)))
+                for n in names])
 
-def _key(scan, up=False):
-    flags = KEYEVENTF_SCANCODE | (KEYEVENTF_KEYUP if up else 0)
-    return INPUT(type=INPUT_KEYBOARD, u=_INPUTUNION(ki=KEYBDINPUT(0, scan, flags, 0, 0)))
+    def _mouse_move(dx, dy=0):
+        _send(INPUT(type=INPUT_MOUSE, u=_INPUTUNION(mi=MOUSEINPUT(int(dx), int(dy), 0, MOUSEEVENTF_MOVE, 0, 0))))
 
+    def _front_title():
+        buf = ctypes.create_unicode_buffer(256)
+        _user32.GetWindowTextW(_user32.GetForegroundWindow(), buf, 256)
+        return buf.value
 
-def _mouse_move(dx, dy=0):
-    _send(INPUT(type=INPUT_MOUSE, u=_INPUTUNION(mi=MOUSEINPUT(int(dx), int(dy), 0, MOUSEEVENTF_MOVE, 0, 0))))
+    def _held():
+        return [n for n, vk in _VK.items() if _user32.GetAsyncKeyState(vk) & 0x8000]
+
+elif _IS_MAC:
+    # Quartz events (pyobjc). The game runs in Wine (CrossOver/Whisky), which reads
+    # them like a real keyboard/mouse. Needs Accessibility permission for the
+    # terminal/Python that runs this (System Settings > Privacy & Security).
+    import Quartz
+    from AppKit import NSWorkspace
+
+    # macOS virtual key codes (ANSI layout positions, so WASD stays WASD on any layout).
+    _MACKEY = {"w": 13, "a": 0, "s": 1, "d": 2, "space": 49, "shift": 56,
+               "e": 14, "f": 3, "r": 15, "q": 12, "ctrl": 59, "tab": 48}
+    _src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+    _held_flags = set()
+
+    def _press(names, up=False):
+        for n in names:
+            code = _MACKEY[n]
+            if n in ("shift", "ctrl"):
+                # Modifiers are flag changes on macOS, not plain key presses.
+                flag = Quartz.kCGEventFlagMaskShift if n == "shift" else Quartz.kCGEventFlagMaskControl
+                _held_flags.discard(flag) if up else _held_flags.add(flag)
+                ev = Quartz.CGEventCreateKeyboardEvent(_src, code, not up)
+                Quartz.CGEventSetType(ev, Quartz.kCGEventFlagsChanged)
+            else:
+                ev = Quartz.CGEventCreateKeyboardEvent(_src, code, not up)
+            flags = 0
+            for f in _held_flags:
+                flags |= f
+            Quartz.CGEventSetFlags(ev, flags)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+
+    def _mouse_move(dx, dy=0):
+        # A mouse-moved event at the current cursor spot carrying the delta: Wine
+        # turns the delta into raw mouse movement while the game captures the cursor.
+        here = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+        ev = Quartz.CGEventCreateMouseEvent(_src, Quartz.kCGEventMouseMoved, here, Quartz.kCGMouseButtonLeft)
+        Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaX, int(dx))
+        Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaY, int(dy))
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+
+    def _front_title():
+        """Front app's name + its window titles (titles need Screen Recording
+        permission; without it the app name alone is used)."""
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if app is None:
+            return ""
+        parts = [str(app.localizedName() or "")]
+        try:
+            pid = app.processIdentifier()
+            wins = Quartz.CGWindowListCopyWindowInfo(
+                Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+                Quartz.kCGNullWindowID) or []
+            parts += [str(w.get("kCGWindowName") or "") for w in wins if w.get("kCGWindowOwnerPID") == pid]
+        except Exception:
+            pass
+        return " ".join(parts)
+
+    def _held():
+        state = Quartz.kCGEventSourceStateHIDSystemState
+        held = [n for n, code in _MACKEY.items() if Quartz.CGEventSourceKeyState(state, code)]
+        if Quartz.CGEventSourceButtonState(state, Quartz.kCGMouseButtonLeft):
+            held.append("lmb")
+        if Quartz.CGEventSourceButtonState(state, Quartz.kCGMouseButtonRight):
+            held.append("rmb")
+        return held
+
+else:
+    def _press(names, up=False):
+        pass
+
+    def _mouse_move(dx, dy=0):
+        pass
+
+    def _front_title():
+        return ""
+
+    def _held():
+        return []
+
+_SUPPORTED = _IS_WINDOWS or _IS_MAC
+
+# Window/app to require in front. On Windows the window title is "Void Crew". On a
+# Mac under Wine the front app is often called "wine64-preloader" (Whisky) or
+# "Void Crew" (CrossOver), so by default either matches; set MOVE_WINDOW to override.
+_FRONT_MATCH = [w.strip().lower() for w in (MOVE_WINDOW or "").split("|") if w.strip()]
+if _IS_MAC and os.environ.get("MOVE_WINDOW") is None:
+    _FRONT_MATCH = ["void crew", "wine"]
 
 # --- Low-level helpers for the agent (navigator / recorder) --------------------
 
-# Scan codes by key name, for holding keys from code.
-SCANCODES = {
-    "w": SC_W, "a": SC_A, "s": SC_S, "d": SC_D, "space": SC_SPACE, "shift": SC_LSHIFT,
-    "e": 0x12, "f": 0x21, "r": 0x13, "q": 0x10, "ctrl": 0x1D, "tab": 0x0F,
-}
-# Virtual-key codes for reading what the user presses (recorder).
-VKEYS = {
-    "w": 0x57, "a": 0x41, "s": 0x53, "d": 0x44, "space": 0x20, "shift": 0xA0,
-    "e": 0x45, "f": 0x46, "r": 0x52, "q": 0x51, "ctrl": 0xA2, "tab": 0x09,
-    "lmb": 0x01, "rmb": 0x02,
-}
-
 
 def key_down(name):
-    _send(_key(SCANCODES[name]))
+    _press([name])
 
 
 def key_up(name):
-    _send(_key(SCANCODES[name], up=True))
+    _press([name], up=True)
 
 
 def mouse_move(dx, dy=0):
@@ -240,22 +329,24 @@ def mouse_move(dx, dy=0):
 
 
 def keys_held():
-    """Names of VKEYS keys the user is holding right now (for recording demos)."""
-    if not _IS_WINDOWS:
+    """Names of keys the user is holding right now (for recording demos)."""
+    try:
+        return _held()
+    except Exception:
         return []
-    return [n for n, vk in VKEYS.items() if _user32.GetAsyncKeyState(vk) & 0x8000]
 
 
 def game_in_front():
-    """True if the game window is the foreground window (always True if MOVE_WINDOW is empty)."""
-    if not _IS_WINDOWS:
+    """True if the game is the front window/app (always True if MOVE_WINDOW is empty)."""
+    if not _SUPPORTED:
         return False
-    if not MOVE_WINDOW:
+    if not _FRONT_MATCH:
         return True
-    hwnd = _user32.GetForegroundWindow()
-    buf = ctypes.create_unicode_buffer(256)
-    _user32.GetWindowTextW(hwnd, buf, 256)
-    return MOVE_WINDOW.lower() in buf.value.lower()
+    try:
+        title = _front_title().lower()
+    except Exception:
+        return False
+    return any(m in title for m in _FRONT_MATCH)
 
 # --- Running commands ---------------------------------------------------------
 
@@ -285,8 +376,8 @@ def run(cmd):
     if cmd["kind"] == "stop":
         stop()
         return "pysähdyttiin"
-    if not _IS_WINDOWS:
-        return "ohitettu: ei Windows"
+    if not _SUPPORTED:
+        return f"ohitettu: ei tuettu käyttöjärjestelmä ({sys.platform})"
     if not game_in_front():
         return f"ohitettu: '{MOVE_WINDOW}' ei ole edessä"
     with _lock:
@@ -303,9 +394,9 @@ def run(cmd):
 
 def _execute(cmd):
     if cmd["kind"] == "jump":
-        _send(_key(SC_SPACE))
+        _press(["space"])
         time.sleep(0.08)
-        _send(_key(SC_SPACE, up=True))
+        _press(["space"], up=True)
     elif cmd["kind"] == "turn":
         # In small steps: one huge mouse delta is often clamped or ignored.
         total = round(TURN_PIXELS_90 * cmd["degrees"] / 90)
@@ -319,12 +410,12 @@ def _execute(cmd):
             done = target
             time.sleep(0.01)
     elif cmd["kind"] == "move":
-        keys = list(cmd["keys"]) + ([SC_LSHIFT] if cmd["run"] else [])
-        _send(*[_key(k) for k in keys])
+        keys = list(cmd["keys"]) + (["shift"] if cmd["run"] else [])
+        _press(keys)
         try:
             end = time.monotonic() + cmd["secs"]
             while time.monotonic() < end:
                 if _cancel.wait(0.05) or not game_in_front():
                     break
         finally:
-            _send(*[_key(k, up=True) for k in reversed(keys)])
+            _press(list(reversed(keys)), up=True)

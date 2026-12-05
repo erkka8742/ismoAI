@@ -25,6 +25,7 @@ import time
 import glob
 import heapq
 import threading
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -37,6 +38,9 @@ import game_input as gi
 
 AGENT_BIND = os.environ.get("AGENT_BIND", "127.0.0.1")   # 0.0.0.0 on the AI's own PC
 AGENT_PORT = int(os.environ.get("AGENT_PORT", "8766"))
+# Shared secret for /command when the agent listens on the network (same value in the
+# bot's .env). Empty = no check (fine while it only listens on 127.0.0.1).
+AGENT_TOKEN = os.environ.get("AGENT_TOKEN", "")
 NAV_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nav")
 CALIB_FILE = os.path.join(NAV_DIR, "calibration.json")
 
@@ -1041,6 +1045,9 @@ def start():
                 self._json(400, {"error": str(e)})
                 return
             if self.path.startswith("/telemetry"):
+                if self.client_address[0] not in ("127.0.0.1", "::1"):
+                    self._json(403, {"error": "telemetry only from this computer's game"})
+                    return
                 _on_telemetry(msg)
                 # Tells the mod how often to send: full rate only when we use it.
                 if recorder.on or navigator.busy():
@@ -1051,6 +1058,9 @@ def start():
                     hz = TELEMETRY_HZ_IDLE
                 self._json(200, {"hz": hz, "need_stations": not _stations_received})
             elif self.path.startswith("/command"):
+                if AGENT_TOKEN and self.headers.get("X-Agent-Token") != AGENT_TOKEN:
+                    self._json(403, {"error": "wrong or missing AGENT_TOKEN"})
+                    return
                 try:
                     self._json(200, {"result": handle_command(msg)})
                 except Exception as e:
@@ -1074,10 +1084,19 @@ def start():
 
 def send_command(url, cmd, timeout=3.0):
     """Client side (the bot): POSTs a command to a remote agent, returns its result text."""
+    headers = {"Content-Type": "application/json"}
+    if AGENT_TOKEN:
+        headers["X-Agent-Token"] = AGENT_TOKEN
     req = urllib.request.Request(url.rstrip("/") + "/command", data=json.dumps(cmd).encode("utf-8"),
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = json.loads(r.read().decode("utf-8"))
+                                 headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        data = json.loads(e.read().decode("utf-8") or "{}")
+        return f"virhe: {data.get('error', e)}"
+    except OSError as e:
+        return f"virhe: agentti ei vastaa ({url}): {e}"
     return data.get("result") or data.get("error", "")
 
 
