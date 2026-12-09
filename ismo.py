@@ -24,11 +24,16 @@ load_dotenv()
 import game_input   # voice movement ("Ismo, liiku eteenpäin"); reads env, so after load_dotenv
 import agent        # Void Crew AI agent: telemetry, demo recording, walking to posts
 
-# Where the agent runs. Empty = inside this bot (same PC as the game). Set it to
-# e.g. http://192.168.1.20:8766 when the agent plays on another PC.
-AGENT_URL = os.environ.get("AGENT_URL", "").strip()
-GOTO_PENDING_S = 5.0          # "mene vasempaan" ... how long to wait for "tykkiin"
-goto_pending_text, goto_pending_until = "", 0.0
+# Which computer plays the game: PLAY_ON=mac or PLAY_ON=pc in .env.
+#   mac: the agent runs on the Mac, reached at AGENT_URL (see MAC_SETUP.md).
+#   pc:  the agent runs inside this bot, on this PC; AGENT_URL is ignored.
+PLAY_ON = os.environ.get("PLAY_ON", "mac").strip().lower()
+if PLAY_ON not in ("mac", "pc"):
+    sys.exit(f"PLAY_ON must be 'mac' or 'pc', not {PLAY_ON!r}")
+AGENT_URL = os.environ.get("AGENT_URL", "").strip() if PLAY_ON == "mac" else ""
+if PLAY_ON == "mac" and not AGENT_URL:
+    sys.exit("PLAY_ON=mac needs AGENT_URL in .env (or set PLAY_ON=pc).")
+print(f"[AGENT] Playing on {PLAY_ON.upper()}" + (f" ({AGENT_URL})" if AGENT_URL else ""))
 
 
 # Ismo answers an order with one of these: okay lines when the agent took it,
@@ -39,7 +44,7 @@ ORDER_OK_LINES = ["asia_on_selvä", "ilman_muuta", "joo_ilman_muuta", "kyllä_to
 ORDER_FAIL_LINES = ["ei_se_käy", "en_tiedä", "no_eihän_tästä_mitään_tule", "ei_mulla_oo__tässä_osaa_eikä_arpaa",
                     "mitä_ihmettä", "ai_hitto"]
 ORDER_FAIL_PREFIXES = ("ohitettu", "ei ", "virhe", "jo siellä")
-ACK_KINDS = ("goto", "move", "turn", "jump", "record_start", "record_stop")
+ACK_KINDS = ("goto", "goto_place", "use_terminal", "fix_ship", "lightspeed", "load_missile", "gravity_scoop", "stand_up", "move", "turn", "jump", "record_start", "record_stop")
 _last_ack = None
 
 
@@ -57,24 +62,105 @@ def say_ack(ok, lines=None):
         bot.loop.call_soon_threadsafe(lambda: play_over_song([path]) if song_playing else queue_audio(path))
 
 
+def run_agent_command(cmd):
+    """Sends one command to the agent (remote or in-process) and returns its status text."""
+    try:
+        if AGENT_URL:
+            result = agent.send_command(AGENT_URL, cmd)
+        else:
+            result = agent.handle_command(cmd)
+    except Exception as e:
+        result = f"virhe: {e}"
+    result = str(result)
+    print(f"[MOVE] {cmd['kind']}: {result}")
+    return result
+
+
+def ack_result(cmd, result):
+    """Ismo confirms (or refuses) an order out loud."""
+    if cmd["kind"] in ACK_KINDS:
+        if result.startswith("jo siellä"):
+            say_ack(True, ["no_täällähän_minä"])      # already there
+        else:
+            say_ack(not result.startswith(ORDER_FAIL_PREFIXES))
+
+
 def agent_command(cmd):
-    """Sends a parsed movement/navigation command to the agent, logs the result,
+    """Sends a parsed movement/navigation command to the agent in the background,
     and has Ismo confirm (or refuse) the order out loud."""
-    def run():
-        try:
-            if AGENT_URL:
-                result = agent.send_command(AGENT_URL, cmd)
-            else:
-                result = agent.handle_command(cmd)
-        except Exception as e:
-            result = f"virhe: {e}"
-        print(f"[MOVE] {cmd['kind']}: {result}")
-        if cmd["kind"] in ACK_KINDS:
-            if str(result).startswith("jo siellä"):
-                say_ack(True, ["no_täällähän_minä"])      # already sitting there
-            else:
-                say_ack(not str(result).startswith(ORDER_FAIL_PREFIXES))
-    threading.Thread(target=run, daemon=True).start()
+    threading.Thread(target=lambda: ack_result(cmd, run_agent_command(cmd)), daemon=True).start()
+
+
+# Long tasks: when one ends, Ismo says something fitting (the decision model picks the
+# line for how it went). Any newer command cancels the wait (_task_token changes).
+TASK_DONE_EVENTS = {
+    "fix_ship": ("Ismo sai juuri aluksen käynnistettyä: homunculus on keskustietokoneessa, "
+                 "keskustietokone on päällä ja hyppymoottorit latautuvat. Alus on valmis lähtöön.",
+                 "Ismo yritti käynnistää aluksen (homunculus keskustietokoneeseen, tietokone päälle, "
+                 "hyppymoottorit latautumaan), mutta se epäonnistui: {status}."),
+    "load_missile": ("Ismo haki ohjuksen valmistimesta ja latasi sen ohjuslaukaisimeen (tai sen "
+                     "viereiselle hyllylle). Ohjus on valmiina.",
+                     "Ismo yritti ladata ohjusta laukaisimeen, mutta se epäonnistui: {status}."),
+    "gravity_scoop": ("Ismo kävi kääntämässä aluksen imun (gravity scoop) kytkimestä. Imu on nyt "
+                      "niin kuin pyydettiin.",
+                      "Ismo yritti kääntää imua (gravity scoop) päälle tai pois, mutta se epäonnistui: {status}."),
+    # Success: no comment, he already said "nyt mennään" and the jump itself is a game event.
+    "lightspeed": (None,
+                   "Ismo yritti viedä aluksen valonnopeuteen (tyhjiöhyppy), mutta se epäonnistui: {status}."),
+}
+# Said in the middle of a task, when the agent's status reaches this phase.
+TASK_PHASE_EVENTS = {
+    "lightspeed": {"helm on": "Ismo istuu pilotin paikalla, ruori on päällä ja hän on lähdössä "
+                              "valonnopeuteen: nyt mennään! Kaikkien pitää istua paikoillaan."},
+}
+TASK_DONE_QUESTION = ("Mikä Ismon repliikki sopii parhaiten siihen, mitä pelissä juuri tapahtui "
+                      "(keskustelun viimeinen viesti)? Ismo kommentoi sitä kavereilleen.")
+TASK_TIMEOUT_S = 300
+_task_token = 0
+
+
+def agent_status():
+    """The agent's navigator status text ("starting", "arrived", "failed: ..."), or ""."""
+    try:
+        if AGENT_URL:
+            with urllib.request.urlopen(AGENT_URL.rstrip("/") + "/status", timeout=1.5) as r:
+                return json.load(r).get("navigator", "")
+        return agent.navigator.status
+    except Exception:
+        return ""
+
+
+def watch_task(cmd):
+    """After a long task starts, waits for it to end and has Ismo comment on it."""
+    global _task_token
+    _task_token += 1
+    events = TASK_DONE_EVENTS.get(cmd["kind"])
+    if not events:
+        return
+    token = _task_token
+    phases = dict(TASK_PHASE_EVENTS.get(cmd["kind"], {}))
+
+    def wait():
+        time.sleep(1.0)
+        end = time.monotonic() + TASK_TIMEOUT_S + (600 if phases else 0)
+        while time.monotonic() < end:
+            if token != _task_token:
+                return                      # another command took over
+            st = agent_status()
+            if st in phases:
+                conversation.append(f"Peli: {phases.pop(st)}")
+                respond(ISMO, TASK_DONE_QUESTION)
+            ok = st.startswith("arrived")
+            if ok or st.startswith(("failed", "error", "no route")):
+                text = events[0] if ok else events[1].format(status=st)
+                print(f"[MOVE] {cmd['kind']} done: {st}")
+                if text:
+                    conversation.append(f"Peli: {text}")
+                    respond(ISMO, TASK_DONE_QUESTION)
+                return
+            time.sleep(0.5)
+
+    threading.Thread(target=wait, daemon=True).start()
 
 # --- DEBUG: keep py-cord's gateway/voice warnings+errors in a file. Voice now
 # works, so this is at WARNING level (set to DEBUG to trace a voice handshake). ---
@@ -126,7 +212,10 @@ DECISION_EXTRA_MIN_P = 0.25   # a 2nd line must be at least this probable
 TRANSCRIBE_MODEL = os.environ.get("TRANSCRIBE_MODEL", "openai/gpt-transcribe")
 TRANSCRIBE_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
 TRANSCRIBE_LANGUAGE = "fi"
-TRANSCRIBE_PROMPT = "Keskustelu Ismo Laitelan ja Seppo Taalasmaan kanssa."   # biases toward the names
+# Biases toward the names and Ismo's game commands (short commands are easily misheard,
+# e.g. "Ismo alus kuntoon" came out as "Ismo, aluskunta.").
+TRANSCRIBE_PROMPT = ("Keskustelu Ismo Laitelan ja Seppo Taalasmaan kanssa. Ismo alus kuntoon. "
+                     "Ismo alukseen. Ismo valonnopeuteen. Ismo lataa ohjuksia. Ismo ruoriin. Ismo laita imu päälle. Ismo laita imu pois.")
 ENDPOINT_S = 0.8      # this long without packets from a user = they stopped talking
                       # (may cut sentences at breathing pauses; 1.5 avoided that but felt slow)
 MIN_SPEECH_S = 0.3    # shorter clips are noise, not worth transcribing
@@ -332,8 +421,7 @@ def transcribe_and_queue(pcm48):
                 print(f"Transcription Error: {str(e)[:160]}")
                 return
     if text:
-        # The audio travels along: the ship computer listens to the real voice.
-        transcription_queue.put((text, pcm48))
+        transcription_queue.put(text)
     else:
         print(f"[DEBUG] {len(pcm48) / 96000:.1f}s of audio transcribed as nothing")
 
@@ -385,15 +473,15 @@ def process_audio():
     print("[DEBUG] Transcript worker started, waiting for transcripts...")
     while True:
         item = transcription_queue.get()
-        full_text, pcm = item if isinstance(item, tuple) else (item, None)
+        full_text = item
         try:
-            handle_transcript(full_text, pcm)
+            handle_transcript(full_text)
         except Exception as e:
             import traceback
             print(f"Error in processing: {e}")
             traceback.print_exc()
 
-def handle_transcript(full_text, pcm=None):
+def handle_transcript(full_text):
     """Applies hiljaa/puhutaan/name gating, then lets the addressed characters answer.
 
     Seppo answers only when named. Ismo answers when named, and in puhutaan
@@ -416,41 +504,15 @@ def handle_transcript(full_text, pcm=None):
     ismo_at, seppo_at = mention_pos(ISMO), mention_pos(SEPPO)
     ismo_answers = ismo_at is not None
 
-    # --- Movement: "Ismo, liiku eteenpäin" -> presses keys in the game window ---
-    # "seis"/"pysähdy" stops a move even without the name (and still falls
-    # through, so it also stops a song).
-    # "Ismo, mene ruoriin" walks to a post; "aloita/lopeta nauhoitus" records demo walks.
-    global goto_pending_text, goto_pending_until
-    move = game_input.parse(text_clean)
-    if not move and time.monotonic() < goto_pending_until:
-        # Second half of a command cut by a pause: "Ismo, mene vasempaan" + "tykkiin".
-        move = game_input.parse(goto_pending_text + " " + text_clean)
-        if move and move["kind"] == "goto":
-            ismo_at = 0   # the first half named him
-        else:
-            move = None
-    goto_pending_until = 0.0
-    if move and move["kind"] == "goto_pending":
-        if ismo_at is not None:
-            goto_pending_text, goto_pending_until = text_clean, time.monotonic() + GOTO_PENDING_S
-            print("[MOVE] Waiting for the post name...")
-            conversation.append(f"Käyttäjä: {full_text}")
-            return
-        move = None
-    if move and move["kind"] == "stop":
-        if game_input.moving() or (not AGENT_URL and agent.navigator.busy()):
-            agent_command(move)
-        elif AGENT_URL:
-            agent_command(move)     # remote agent: can't see if it's busy, just send
-    elif move and ismo_at is not None:
-        agent_command(move)
+    # --- "Ismo seis": instant brake for the game character, no model call ---
+    # Other game actions are picked by the decision model (ismo_turn).
+    if ismo_at is not None and GAME_STOP.search(text_clean):
+        if game_input.moving() or AGENT_URL or agent.navigator.busy():
+            agent_command({"kind": "stop"})
+        watch_task({"kind": "_none"})       # no "done" comment for a task he was told to stop
         conversation.append(f"Käyttäjä: {full_text}")
-        return
-
-    # --- Ship computer: "Computer, ..." -> the ship AI answers in its own voice ---
-    if pcm is not None and SHIP_WAKE.search(text_clean):
-        conversation.append(f"Käyttäjä: {full_text}")
-        threading.Thread(target=ship_converse, args=(full_text, pcm), daemon=True).start()
+        if song_playing or song_pending:
+            stop_song()
         return
 
     # --- Music: "soita <song>" plays it from YouTube; "seis"/"lopeta"/"hiljaa" stops it ---
@@ -520,7 +582,10 @@ def handle_transcript(full_text, pcm=None):
 
     conversation.append(f"Käyttäjä: {full_text}")
     for _, char in sorted(speakers, key=lambda s: s[0]):
-        respond(char)
+        if char is ISMO and ismo_at is not None:
+            ismo_turn()        # named: may act in the game instead of talking
+        else:
+            respond(char)
 
 # --- 5b. BANTER MODE ---
 BANTER_TRIGGER = re.compile(r"\b(ismo|isma|osmo)\w* ja (seppo|sepo)\w*|\b(seppo|sepo)\w* ja (ismo|isma|osmo)\w*")
@@ -603,16 +668,7 @@ def respond(char, question=None, max_lines=DECISION_MAX_LINES):
     except Exception as e:
         print(f"LLM Error ({char.name}): {e}")
         return
-
-    for index in indexes:
-        if 0 <= index < len(char.lines):
-            # Queue audio safely from this thread
-            file_path = f"{char.folder}/{char.lines[index]}.wav"
-            try:
-                if bot.loop and bot.loop.is_running():
-                    bot.loop.call_soon_threadsafe(queue_audio, file_path)
-            except RuntimeError:
-                print("[DEBUG] Event loop closed, skipping audio playback")
+    play_lines(char, indexes)
 
 def _decide(state, questions):
     """POSTs to the OpenRouter Decisions API and returns its answers dict."""
@@ -640,43 +696,109 @@ def _ranked(answer):
     ranked = sorted(probs.items(), key=lambda kv: kv[1], reverse=True)
     return ranked or [(answer["choice"], 1.0)]
 
-def pick_lines_decision(char, question=None, max_lines=DECISION_MAX_LINES):
-    """Asks the decision model (OpenRouter Decisions API) which of the
-    character's lines best answers the latest message in the conversation.
+def reply_question(char, question=None):
+    """The decision-model question "which of char's lines fits best?".
 
     A choice question takes at most 255 options. To keep it to one call, a
     character with more lines gets a random 255 of them each time (special
-    "!...!" lines are always included). Returns 0-based char.lines indexes:
-    the winner, plus a runner-up if it's also likely.
+    "!...!" lines are always included).
     """
     del conversation[:-8]
-    state = "\n".join(conversation)
     instructions = f"{char.persona}\n\n" + (question or (
         f"Mikä {char.genitive} repliikki sopii parhaiten "
         "vastaukseksi keskustelun viimeiseen viestiin?"
     ))
     options = char.options
-
     keys = [k for k in options if k not in char.recent]
     if len(keys) > DECISION_MAX_OPTIONS:
         pinned = [k for k in keys if char.lines[int(k[1:]) - 1].startswith("!")]
         rest = [k for k in keys if k not in pinned]
         keys = pinned + random.sample(rest, DECISION_MAX_OPTIONS - len(pinned))
+    return {"type": "choice", "instructions": instructions,
+            "criteria": {k: options[k] for k in keys}}
 
-    final = _decide(state, {"reply": {
-        "type": "choice",
-        "instructions": instructions,
-        "criteria": {k: options[k] for k in keys},
-    }})["reply"]
-    ranked = _ranked(final)
+def reply_picks(char, answer, max_lines=DECISION_MAX_LINES):
+    """0-based char.lines indexes from a reply answer: the winner, plus a
+    runner-up if it's also likely. Logs it and adds it to the conversation."""
+    ranked = _ranked(answer)
     picks = [k for k, p in ranked[:max_lines]
              if k == ranked[0][0] or p >= DECISION_EXTRA_MIN_P]
-
     char.recent.extend(picks)
-    said = [options[k] for k in picks]
+    said = [char.options[k] for k in picks]
     print(f"{char.name}: {said} (p={[round(p, 2) for k, p in ranked[:len(picks)]]})")
     conversation.append(f"{char.name}: {' '.join(said)}")
     return [int(k[1:]) - 1 for k in picks]
+
+def pick_lines_decision(char, question=None, max_lines=DECISION_MAX_LINES):
+    """Asks the decision model (OpenRouter Decisions API) which of the
+    character's lines best answers the latest message in the conversation."""
+    answer = _decide("\n".join(conversation[-8:]), {"reply": reply_question(char, question)})["reply"]
+    return reply_picks(char, answer, max_lines)
+
+def play_lines(char, indexes):
+    for index in indexes:
+        if 0 <= index < len(char.lines):
+            file_path = f"{char.folder}/{char.lines[index]}.wav"
+            try:
+                if bot.loop and bot.loop.is_running():
+                    bot.loop.call_soon_threadsafe(queue_audio, file_path)
+            except RuntimeError:
+                print("[DEBUG] Event loop closed, skipping audio playback")
+
+# --- 5a. GAME ACTIONS ---
+# When Ismo is named and his character is in the game, the decision model gets the
+# actions possible right now (from the agent: posts on the ship, places in the hub,
+# walking...) next to the usual "which line" question, in the same call. It decides
+# from the meaning of the sentence; there are no fixed command words.
+ACTION_NONE = "none"
+ACTION_MIN_P = 0.5        # the top choice, if an action, must be at least this probable, else he just talks
+GAME_STOP = re.compile(r"\b(seis|pysähdy\w*|pysähty\w*|pysäytä|stop|stoppaa)\b")
+
+def current_actions():
+    """{"where", "actions"} from the agent; no actions if the game isn't running."""
+    try:
+        return agent.fetch_actions(AGENT_URL) if AGENT_URL else agent.available_actions()
+    except Exception as e:
+        print(f"[AGENT] Action list failed: {e}")
+        return {"where": "", "actions": []}
+
+def ismo_turn():
+    """Ismo was named: act in the game if that's what was asked, otherwise answer."""
+    ctx = current_actions()
+    actions = ctx.get("actions") or []
+    if not actions:
+        respond(ISMO)
+        return
+    by_id = {a["id"]: a for a in actions}
+    criteria = {ACTION_NONE: "Ei mitään pelitoimintoa: viesti on pelkkää puhetta, kysymys tai jotain muuta."}
+    criteria.update({a["id"]: a["label"] for a in actions})
+    action_q = {"type": "choice", "criteria": criteria, "instructions": (
+        "Ismo ohjaa omaa pelihahmoaan Void Crew -avaruuspelissä. " + ctx.get("where", "") +
+        " Pyytääkö keskustelun viimeinen viesti Ismoa tekemään pelissä jotain? Valitse se toiminto, "
+        "joka parhaiten vastaa pyynnön tarkoitusta, tai 'none' jos viesti ei pyydä mitään toimintoa. "
+        "Viestit ovat puheentunnistuksen tekstiä: komennot ovat usein lyhyitä ilman verbiä ja sanat "
+        "voivat olla vähän väärin kuultuja. Esimerkiksi 'Ismo alus kuntoon' (myös väärin kuultuna "
+        "'aluskunta', 'alus kunto') tarkoittaa alus kuntoon -tehtävää, 'Ismo alukseen' tarkoittaa "
+        "mene alukseen, 'Ismo ruoriin' tarkoittaa mene ruoriin.")}
+    try:
+        answers = _decide("\n".join(conversation[-8:]), {"action": action_q, "reply": reply_question(ISMO)})
+    except Exception as e:
+        print(f"LLM Error (Ismo): {e}")
+        return
+    ranked = _ranked(answers["action"])
+    choice, prob = ranked[0]
+    print(f"[MOVE] Decision: {by_id[choice]['label'] if choice in by_id else 'ei toimintoa'} (p={prob:.2f})")
+    if choice in by_id and prob >= ACTION_MIN_P:
+        cmd = by_id[choice]["cmd"]
+        conversation.append(f"Ismo (pelissä): {by_id[choice]['label']}")
+        result = run_agent_command(cmd)
+        ack_result(cmd, result)
+        if result.startswith("menossa"):
+            watch_task(cmd)
+        else:
+            watch_task({"kind": "_none"})   # cancels any older wait
+        return
+    play_lines(ISMO, reply_picks(ISMO, answers["reply"]))
 
 # --- 6. AUDIO PLAYBACK ---
 # Queue items are voice-line paths (str) or songs: ("song", path, title).
@@ -755,7 +877,7 @@ def song_position():
 
 def play_over_song(items):
     """Event loop: play items now; a song that was playing resumes afterwards
-    from where it was cut (used by the ship computer)."""
+    from where it was cut."""
     pos = song_position()
     if pos is not None:
         items = list(items) + [("song", current_song["path"], current_song["title"], pos)]
@@ -979,11 +1101,12 @@ def download_audio(video_id):
 GAME_PORT = int(os.environ.get("GAME_PORT", "8765"))
 GAME_REACT_GAP_S = 12          # min seconds between any two game reactions
 GAME_TYPE_COOLDOWN_S = {       # extra per-event-type cooldown (spammy events)
-    "enemy_killed": 60, "hull_breach": 40, "hull_low": 20, "void_jump": 20,
+    "enemy_killed": 60, "void_jump": 20,
     "sector_entered": 30, "boss_phase": 30, "objective": 10,
-    "ship_alert": 45, "ship_log": 20,
 }
 GAME_URGENT = {"ship_destroyed", "player_died"}   # skip the shared gap
+# Ship status events: logged as context (and auto-DJ signals), but Ismo stays quiet.
+GAME_SILENT = {"ship_alert", "ship_log", "hull_low", "hull_breach", "shield_down", "shield_up"}
 GAME_STATE_FRESH_S = 30        # older snapshots mean the game isn't running
 
 # Auto-DJ: the bot starts fitting music by itself at big game moments (a boss
@@ -1126,10 +1249,6 @@ def handle_game_event(ev):
         print("[DEBUG] Void Crew mod connected")
         return
     auto_dj_check(ev)
-    if t == "objective":
-        ship_objective.update(name=ev.get("name", ""), state=ev.get("state", ""))
-    if t in SHIP_CALLOUT_TYPES:
-        ship_callout(ev)   # the ship computer announces these, not Ismo
     desc = describe_game_event(ev)
     if not desc:
         print(f"[GAME] (no reaction) {ev}")
@@ -1142,14 +1261,12 @@ def handle_game_event(ev):
     _game_recent_desc[desc] = now
     print(f"[GAME] {desc}")
     game_events.append(desc)
-    if t in SHIP_CALLOUT_TYPES:
-        return   # already announced by the ship computer
 
     # React only when it can be heard and won't talk over something.
-    if not listening or song_playing or banter_on:
+    if t in GAME_SILENT or not listening or song_playing or banter_on:
         return
-    # Cooldown per alert kind (each ship alert has its own), plus a shared gap.
-    key = f"{t}:{ev.get('event') or ev.get('cls') or ''}" if t == "ship_alert" else t
+    # Cooldown per event type, plus a shared gap.
+    key = t
     if now - _game_last_react.get(key, 0) < GAME_TYPE_COOLDOWN_S.get(t, 0):
         return
     if t not in GAME_URGENT and now - _game_last_react["_any"] < GAME_REACT_GAP_S:
@@ -1215,140 +1332,6 @@ def start_game_server():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"[DEBUG] Void Crew link listening on 127.0.0.1:{GAME_PORT}")
 
-# --- 6d. SHIP COMPUTER ("Computer, ...") ---
-# A snarky English-speaking ship AI (see ship_computer.py). Native
-# voice-to-voice: the crew member's own recorded audio goes to the model,
-# which answers with speech. It gets the live telemetry from the Void Crew mod
-# and also makes short callouts (shield down, breach, low hull).
-import ship_computer
-
-SHIP_WAKE = re.compile(r"\b(computer|kompuut\w*|kompjuut\w*|komputer\w*|tietokone\w*)\b")
-SHIP_HISTORY_TURNS = 6                 # remembered exchanges ("Crew: ..." / "Ship: ...")
-ship_history = collections.deque(maxlen=SHIP_HISTORY_TURNS * 2)
-ship_objective = {"name": "", "state": ""}
-_ship_lock = threading.Lock()          # one ship answer at a time
-
-SHIP_CALLOUT_TYPES = {"shield_down", "shield_up", "hull_breach", "hull_low"}
-SHIP_CALLOUT_COOLDOWN_S = {"shield_down": 8, "shield_up": 15, "hull_breach": 20, "hull_low": 15}
-_ship_last_callout = {}
-
-JUMP_EN = {
-    "VoidJumpInactive": "in normal space", "VoidJumpAligning": "aligning for a void jump",
-    "VoidJumpExitVectorSet": "exit vector set, ready to jump",
-    "VoidJumpSpinningUp": "void drive spinning up", "VoidJumpTravellingStable": "travelling through the void",
-    "VoidJumpTravellingUnstable": "in an UNSTABLE void jump", "VoidJumpInterdiction": "pulled out of the void (interdiction)",
-    "VoidJumpApproachingDestination": "arriving from the void", "VoidJumpSpinningDown": "void drive spinning down",
-}
-
-def ship_status_en():
-    """English telemetry for the ship computer ('' when the game isn't running)."""
-    if not game_state or time.monotonic() - game_state.get("_at", 0) > GAME_STATE_FRESH_S:
-        return ""
-    lines = []
-    if game_state.get("in_hub"):
-        lines.append("Docked at the hub, not on a mission.")
-    if game_state.get("sector"):
-        lines.append(f"Sector: {game_state['sector']}.")
-    hull = game_state.get("hull", -1)
-    if hull is not None and hull >= 0:
-        lines.append(f"Hull integrity: {round(hull * 100)} percent.")
-    breaches = game_state.get("breaches", -1)
-    if breaches is not None and breaches >= 0:
-        lines.append(f"Hull breaches: {breaches}.")
-    shields = game_state.get("shields") or ""
-    if shields:
-        parts = [p.split(":") for p in shields.split(",") if ":" in p]
-        lines.append("Shields: " + ", ".join(f"{d.lower()} {v} percent" for d, v in parts) + ".")
-    jump = JUMP_EN.get(game_state.get("void_jump", ""))
-    if jump:
-        lines.append(f"Void drive: {jump}.")
-    if ship_objective["name"]:
-        lines.append(f"Objective: {ship_objective['name']} ({ship_objective['state'].lower()}).")
-    if game_events:
-        lines.append("Recent events (Finnish log): " + " | ".join(game_events))
-    return "\n".join(lines)
-
-def ship_converse(said_text, pcm48):
-    """Own thread: the crew member's audio -> ship's spoken answer."""
-    if not _ship_lock.acquire(blocking=False):
-        print("[SHIP] Busy, ignoring")
-        return
-    try:
-        t = time.monotonic()
-        pcm, reply = ship_computer.converse(pcm48_to_wav16k(pcm48), ship_status_en(), list(ship_history))
-        if not pcm:
-            print("[SHIP] No audio in reply")
-            return
-        path = ship_computer.write_wav(os.path.join(ship_computer.REPLY_DIR, f"reply_{int(time.time() * 1000)}.wav"), pcm)
-        print(f"[SHIP] ({ship_computer.provider()}, {time.monotonic() - t:.1f}s) {reply}")
-        ship_history.append(f"Crew: {said_text}")
-        ship_history.append(f"Ship: {reply}")
-        conversation.append(f"Aluksen tietokone: {reply}")
-        if bot.loop and bot.loop.is_running():
-            bot.loop.call_soon_threadsafe(play_over_song, [path])
-        _cleanup_ship_replies()
-    except Exception as e:
-        import traceback
-        print(f"[SHIP] Error: {e}")
-        traceback.print_exc()
-    finally:
-        _ship_lock.release()
-
-def _cleanup_ship_replies(keep=20):
-    try:
-        files = sorted(os.listdir(ship_computer.REPLY_DIR))
-        for f in files[:-keep]:
-            os.remove(os.path.join(ship_computer.REPLY_DIR, f))
-    except OSError:
-        pass
-
-def ship_callout_text(ev):
-    t = ev.get("type")
-    if t == "shield_down":
-        return f"{ev.get('direction', '')} shield down!".strip().capitalize()
-    if t == "shield_up":
-        return f"{ev.get('direction', '')} shield restored.".strip().capitalize()
-    if t == "hull_breach":
-        return "Hull breach detected!"
-    if t == "hull_low":
-        # Rounded to the mod's thresholds so each phrase is cached once.
-        pct = min((75, 50, 25, 10), key=lambda p: abs(p - float(ev.get("hull", 0)) * 100))
-        return f"Warning: hull integrity at {pct} percent!"
-    return None
-
-def ship_prewarm_callouts():
-    """Background: generate every fixed callout once, so even the first one is instant."""
-    events = [{"type": t, "direction": d} for t in ("shield_down", "shield_up")
-              for d in ("Front", "Right", "Rear", "Left")]
-    events += [{"type": "hull_breach"}] + [{"type": "hull_low", "hull": p / 100} for p in (75, 50, 25, 10)]
-    for ev in events:
-        try:
-            ship_computer.say(ship_callout_text(ev))
-        except Exception as e:
-            print(f"[SHIP] Prewarm failed: {e}")
-            return
-
-def ship_callout(ev):
-    """Short spoken alert in the ship's voice (cached phrases, so instant after the first time)."""
-    t, now = ev.get("type"), time.monotonic()
-    key = f"{t}:{ev.get('direction', '')}"
-    if not listening or now - _ship_last_callout.get(key, -99) < SHIP_CALLOUT_COOLDOWN_S.get(t, 10):
-        return
-    _ship_last_callout[key] = now
-    text = ship_callout_text(ev)
-    if not text:
-        return
-
-    def run():
-        try:
-            path = ship_computer.say(text)
-            print(f"[SHIP] Callout: {text}")
-            if bot.loop and bot.loop.is_running():
-                bot.loop.call_soon_threadsafe(play_over_song, [path])
-        except Exception as e:
-            print(f"[SHIP] Callout failed: {e}")
-    threading.Thread(target=run, daemon=True).start()
-
 # --- 7. DISCORD EVENTS ---
 @bot.event
 async def on_ready():
@@ -1363,7 +1346,6 @@ async def on_ready():
             agent.start()
         except OSError as e:
             print(f"[AGENT] Not started, port busy: {e}")
-    threading.Thread(target=ship_prewarm_callouts, daemon=True).start()
 
 async def connect_and_listen(channel):
     """Joins the voice channel and starts the sink. Returns an error message, or None."""

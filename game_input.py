@@ -1,4 +1,5 @@
-"""Voice-controlled movement: "Ismo, liiku eteenpäin" presses keys in the game.
+"""Presses keys and moves the mouse in the game, for the agent's actions
+(walk, turn, jump; the decision model in ismo.py picks which).
 
 Windows (SendInput scan codes) and macOS (Quartz events, for the game running
 under Wine via CrossOver/Whisky). Input is only sent while the game is in front,
@@ -10,149 +11,16 @@ Runs on the computer whose game it controls (inside the agent).
 Env:
   MOVE_WINDOW      window title / app name to require in front (default "Void Crew";
                    on a Mac also "wine"; several with "|"; empty = any window)
-  MOVE_SECONDS     how long one "liiku" holds the key (default 1.0)
-  MOVE_MAX_S       cap for "liiku eteenpäin 5 sekuntia" (default 10)
-  TURN_PIXELS_90   mouse movement for a 90° turn in manual "käänny" commands (default 600)
+  TURN_PIXELS_90   mouse movement for a 90° turn in the "käänny" actions (default 600)
 """
 import os
-import re
 import sys
 import time
 import ctypes
 import threading
 
 MOVE_WINDOW = os.environ.get("MOVE_WINDOW", "Void Crew")
-MOVE_SECONDS = float(os.environ.get("MOVE_SECONDS", "1.0"))
-MOVE_MAX_S = float(os.environ.get("MOVE_MAX_S", "10"))
 TURN_PIXELS_90 = int(os.environ.get("TURN_PIXELS_90", "600"))
-
-# --- What was said -> what to press -------------------------------------------
-
-_WALK = re.compile(r"\b(liik\w*|men\w*|mee|kävel\w*|kävel|siirr\w*|siirry|astu\w*|kulje\w*|juoks\w*|juokse|juoskaa)\b")
-_RUN = re.compile(r"\b(juoks\w*|juokse|juoskaa)\b")
-_TURN = re.compile(r"\b(käänn\w*|käänny|käänty\w*|kääntyy)\b")
-_JUMP = re.compile(r"\b(hypp\w*|hyppää|hyppy)\b")
-_STOP = re.compile(r"\b(seis|pysähdy\w*|pysähty\w*|pysäytä|stop|stoppaa)\b")
-
-_DIRS = [
-    (re.compile(r"\b(eteen\w*|suoraan)\b"), "w", "eteenpäin"),
-    (re.compile(r"\b(taak\w*|taaksepäin|peruuta\w*|peruu\w*)\b"), "s", "taaksepäin"),
-    (re.compile(r"\b(vase\w*|vasemmal\w*)\b"), "a", "vasemmalle"),
-    (re.compile(r"\b(oike\w*|oikeal\w*|oikeel\w*)\b"), "d", "oikealle"),
-]
-_AROUND = re.compile(r"\b(ympäri|ympäriinsä|takaisin)\b")
-
-_NUMBER_WORDS = {
-    "yksi": 1, "yhden": 1, "yks": 1, "kaksi": 2, "kahden": 2, "kaks": 2,
-    "kolme": 3, "kolmen": 3, "neljä": 4, "neljän": 4, "viisi": 5, "viiden": 5,
-    "viis": 5, "kuusi": 6, "kuuden": 6, "kuus": 6, "seitsemän": 7, "seittemän": 7,
-    "kahdeksan": 8, "kaheksan": 8, "yhdeksän": 9, "yheksän": 9, "kymmenen": 10,
-}
-
-
-def _duration(text):
-    """Seconds asked for ("3 sekuntia", "kolme sekuntia", "vähän", "pitkään"), else default."""
-    m = re.search(r"\b(\d+(?:[.,]\d+)?)\b", text)
-    secs = None
-    if m:
-        secs = float(m.group(1).replace(",", "."))
-    else:
-        for w in text.split():
-            if w in _NUMBER_WORDS:
-                secs = float(_NUMBER_WORDS[w])
-                break
-    if secs is None:
-        if re.search(r"\b(vähän|hieman|vähäsen|pikkusen|pikkasen)\b", text):
-            secs = MOVE_SECONDS * 0.4
-        elif re.search(r"\b(paljon|pitkään|pitkälle|kauas|reilusti)\b", text):
-            secs = MOVE_SECONDS * 3
-        else:
-            secs = MOVE_SECONDS
-    return max(0.1, min(secs, MOVE_MAX_S))
-
-
-# Posts on the ship, by spoken word -> target name the agent resolves against the
-# ship's stations (module/chair type names). Qualifiers pick one of several turrets.
-_TARGETS = [
-    (re.compile(r"\b(ruori\w*|ohjaa\w*|ohjaim\w*|ohjausp\w*|ohjat|ohjiin|ohjaks\w*|kuski\w*|kuskin\w*|pilot\w*|helm\w*)\b"), "helm"),
-    (re.compile(r"\b(tyk\w*|tykkiin|tornii\w*|torni\w*|turret\w*|gunner\w*|ampuja\w*)\b"), "turret"),
-    (re.compile(r"\b(fabri\w*|tulosti\w*|valmista\w*)\b"), "fabricator"),
-    (re.compile(r"\b(kartal\w*|kartta\w*|navig\w*|tähtikart\w*)\b"), "map"),
-]
-_QUALIFIERS = {
-    "left": r"\b(vase\w*)\b", "right": r"\b(oike\w*)\b",
-    "front": r"\b(etu\w*|edess\w*|edempä\w*)\b", "back": r"\b(taka\w*|perä\w*)\b",
-    "top": r"\b(ylä\w*|ylempä\w*|ylös)\b", "bottom": r"\b(ala\w+|alempa\w*)\b",   # not bare "ala" (= "start", as in "ala pilotiksi")
-    "1": r"\b(eka\w*|ensimm\w*|yksi|ykkö\w*|1)\b", "2": r"\b(toka\w*|toise\w*|kaksi|kakko\w*|2)\b",
-    "3": r"\b(kolma\w*|kolme|kolmo\w*|3)\b", "4": r"\b(neljä\w*|nelo\w*|4)\b",
-}
-# Moving verbs plus role phrasing: "mee pilotiksi", "rupea ampujaksi", "ota ohjat".
-_GOTO_VERB = re.compile(r"\b(men\w*|mee|mene|kävel\w*|juoks\w*|juokse|siirr\w*|siirry|istu\w*|hyppää|ota|mars"
-                        r"|ala|rupe\w*|ryhdy|ole|toimi"
-                        r"|vei|mei|mees|meep)\b")   # common mishearings of "mee"
-# "Into/onto/as" case endings: "tykkiin", "ruoriin", "tykille", "pilotiksi". With one
-# of these the target alone is a command ("Ismo, vasempaan tykkiin") — no verb needed,
-# while "Ismo, mitä mieltä olet tykistä" isn't.
-_DIRECTIONAL_CASE = re.compile(r"(iin|een|aan|ään|hin|lle|ksi|kse|ks)$")
-# "Ismo, mene vasempaan" + pause + "tykkiin": the post is still coming.
-_PENDING_QUAL = re.compile(r"\b(vasempaan|oikeaan|oikeeseen|etummaiseen|etu\w*seen|takimmaiseen|taka\w*seen"
-                           r"|ensimmäiseen|ekaan|toiseen|tokaan|kolmanteen|ylempään|alempaan)\b")
-_REC_START = re.compile(r"\b(aloita|ala|käynnistä)\s+(nauhoi\w*|tallenn\w*)|\bnauhoita\b")
-_REC_STOP = re.compile(r"\b(lopeta|lopetan|lopetetaan|pysäytä|seis)\s+(nauhoi\w*|tallenn\w*)|\bnauhoitus\s+(loppu|valmis|seis)\b|\btallenna\b")
-
-
-def parse(text_clean):
-    """Movement command in a lowercased, punctuation-free transcript, or None.
-
-    Returns a dict: {"kind": "stop"} | {"kind": "jump"} |
-    {"kind": "move", "keys": [...], "secs": float, "run": bool, "desc": str} |
-    {"kind": "turn", "degrees": int, "desc": str}  (negative = left) |
-    {"kind": "goto", "target": str, "qualifiers": [...], "run": bool, "desc": str} |
-    {"kind": "record_start"} | {"kind": "record_stop"}
-    """
-    if _REC_STOP.search(text_clean):
-        return {"kind": "record_stop"}
-    if _REC_START.search(text_clean):
-        return {"kind": "record_start"}
-    if _STOP.search(text_clean):
-        return {"kind": "stop"}
-
-    verb = _GOTO_VERB.search(text_clean)
-    for rx, target in _TARGETS:
-        m = rx.search(text_clean)
-        if m and (verb or _DIRECTIONAL_CASE.search(m.group(1))):
-            quals = [q for q, pat in _QUALIFIERS.items() if re.search(pat, text_clean)]
-            return {"kind": "goto", "target": target, "qualifiers": quals,
-                    "run": bool(_RUN.search(text_clean)), "desc": m.group(1)}
-    if verb and _PENDING_QUAL.search(text_clean):
-        return {"kind": "goto_pending"}     # "mene vasempaan ..." — wait for the next words
-
-    if _TURN.search(text_clean):
-        if _AROUND.search(text_clean):
-            return {"kind": "turn", "degrees": 180, "desc": "ympäri"}
-        left = re.search(r"\b(vase\w*)\b", text_clean)
-        right = re.search(r"\b(oike\w*)\b", text_clean)
-        if left or right:
-            deg = 90
-            if re.search(r"\b(vähän|hieman|vähäsen|pikkusen|pikkasen)\b", text_clean):
-                deg = 30
-            return {"kind": "turn", "degrees": -deg if left else deg,
-                    "desc": "vasemmalle" if left else "oikealle"}
-        return None
-
-    walk = _WALK.search(text_clean)
-    if walk:
-        found = [(m.start(), key, name) for rx, key, name in _DIRS
-                 for m in [rx.search(text_clean)] if m]
-        if found:
-            found.sort()
-            return {"kind": "move", "keys": [k for _, k, _ in found],
-                    "secs": _duration(text_clean), "run": bool(_RUN.search(text_clean)),
-                    "desc": " ja ".join(n for _, _, n in found)}
-
-    if _JUMP.search(text_clean):
-        return {"kind": "jump"}
-    return None
 
 # --- Sending input: one backend per OS ----------------------------------------
 #
@@ -170,6 +38,7 @@ if _IS_WINDOWS:
     INPUT_MOUSE, INPUT_KEYBOARD = 0, 1
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE = 0x0002, 0x0008
     MOUSEEVENTF_MOVE = 0x0001
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0002, 0x0004
     ULONG_PTR = ctypes.c_size_t
 
     class MOUSEINPUT(ctypes.Structure):
@@ -215,6 +84,10 @@ if _IS_WINDOWS:
 
     def _mouse_move(dx, dy=0):
         _send(INPUT(type=INPUT_MOUSE, u=_INPUTUNION(mi=MOUSEINPUT(int(dx), int(dy), 0, MOUSEEVENTF_MOVE, 0, 0))))
+
+    def _mouse_button(up=False):
+        flag = MOUSEEVENTF_LEFTUP if up else MOUSEEVENTF_LEFTDOWN
+        _send(INPUT(type=INPUT_MOUSE, u=_INPUTUNION(mi=MOUSEINPUT(0, 0, 0, flag, 0, 0))))
 
     def _front_title():
         buf = ctypes.create_unicode_buffer(256)
@@ -263,6 +136,12 @@ elif _IS_MAC:
         Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaY, int(dy))
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
 
+    def _mouse_button(up=False):
+        here = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+        kind = Quartz.kCGEventLeftMouseUp if up else Quartz.kCGEventLeftMouseDown
+        ev = Quartz.CGEventCreateMouseEvent(_src, kind, here, Quartz.kCGMouseButtonLeft)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+
     def _front_title():
         """Front app's name + its window titles (titles need Screen Recording
         permission; without it the app name alone is used)."""
@@ -296,6 +175,9 @@ else:
     def _mouse_move(dx, dy=0):
         pass
 
+    def _mouse_button(up=False):
+        pass
+
     def _front_title():
         return ""
 
@@ -326,6 +208,16 @@ def mouse_move(dx, dy=0):
     """Relative mouse move (look around), only while the game is in front."""
     if game_in_front() and (dx or dy):
         _mouse_move(dx, dy)
+
+
+def mouse_click(hold_s=0.08):
+    """Left click (pick up / put down a carried object), only while the game is in front."""
+    if not game_in_front():
+        return False
+    _mouse_button()
+    time.sleep(hold_s)
+    _mouse_button(up=True)
+    return True
 
 
 def keys_held():

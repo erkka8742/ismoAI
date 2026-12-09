@@ -537,6 +537,8 @@ namespace IsmoLink
         internal static volatile float Hz = 2f;
         /// <summary>Agent has no station list (e.g. it restarted): send it on the next tick.</summary>
         internal static volatile bool StationsWanted;
+        /// <summary>A UI button the agent asks to press (only while Ismo has that terminal open).</summary>
+        internal static volatile string PendingUiAction;
 
         /// <summary>Agent's reply to a telemetry POST: {"hz": 10, "need_stations": true}. Sender thread.</summary>
         internal static void OnAgentReply(string body)
@@ -547,6 +549,8 @@ namespace IsmoLink
                 Hz = hz;
             if (body.Contains("\"need_stations\": true") || body.Contains("\"need_stations\":true"))
                 StationsWanted = true;
+            if (body.Contains("set_exit_vector"))
+                PendingUiAction = "set_exit_vector";
         }
 
         Type chairType;
@@ -563,6 +567,13 @@ namespace IsmoLink
 
         void Update()
         {
+            if (PendingUiAction != null)
+            {
+                var a = PendingUiAction;
+                PendingUiAction = null;
+                try { DoUiAction(a); }
+                catch (Exception e) { Plugin.Log.LogDebug("ui action: " + e.Message); }
+            }
             if (Time.unscaledTime < nextSend || string.IsNullOrEmpty(Plugin.AgentUrl.Value)) return;
             nextSend = Time.unscaledTime + 1f / Mathf.Clamp(Hz, 0.5f, 20f);
             try { Tick(); }
@@ -583,8 +594,12 @@ namespace IsmoLink
         void Tick()
         {
             var lp = G.Static("CG.Game.Player.LocalPlayer", "Instance") as Component;
-            Transform frame = ShipFrame(out string shipName);
-            if (!lp || !frame)
+            // In the hub (lobby) there's no ship to measure against: positions are in
+            // world space, and "Hub" keys the agent's map like a ship name does.
+            bool inHub = G.Static("GameSessionManager", "InHub") is bool hb && hb;
+            string shipName = "Hub";
+            Transform frame = inHub ? null : ShipFrame(out shipName);
+            if (!lp || (!frame && !inHub))
             {
                 if (Time.unscaledTime >= nextIdle)
                 {
@@ -598,35 +613,73 @@ namespace IsmoLink
             var camCtl = G.Get(lp, "CamControl");
             var cam = G.Get(camCtl, "Transform") as Transform;
             if (!cam && camCtl is Component cc && cc) cam = cc.transform;
-            Vector3 pos = frame.InverseTransformPoint(lp.transform.position);
-            Quaternion rot = Quaternion.Inverse(frame.rotation) * (cam ? cam.rotation : lp.transform.rotation);
+            Vector3 pos = frame ? frame.InverseTransformPoint(lp.transform.position) : lp.transform.position;
+            Quaternion rot = (frame ? Quaternion.Inverse(frame.rotation) : Quaternion.identity) * (cam ? cam.rotation : lp.transform.rotation);
             Vector3 e = rot.eulerAngles;
             float pitch = e.x > 180f ? e.x - 360f : e.x;
 
-            // Seated: the SittingInChair ability is active -> its chair's module.
+            // Seated: the SittingInChair ability is active -> its chair's id (see ChairId).
+            // Terminal open: the WorldUiTerminalControls ability is active.
             string seated = "";
+            bool terminalOpen = false, inCloneTube = false;
             object loco = G.Get(lp, "Locomotion");
             if (G.Get(loco, "Abilities") is System.Collections.IEnumerable abilities)
                 foreach (var ab in abilities)
-                    if (ab != null && ab.GetType().Name == "SittingInChair" && G.Get(ab, "IsActive") is bool on && on)
-                        seated = G.Name(G.Get(G.Get(ab, "Chair"), "ConnectedModule"));
+                {
+                    if (ab == null || !(G.Get(ab, "IsActive") is bool on && on)) continue;
+                    string abName = ab.GetType().Name;
+                    if (abName == "SittingInChair")
+                        seated = ChairId(G.Get(ab, "Chair") as Component);
+                    else if (abName == "WorldUiTerminalControls" || abName == "TerminalControls")
+                        terminalOpen = true;
+                    else if (abName == "InClonetube")
+                        inCloneTube = true;   // just spawned: hold F to get out
+                }
+            // In a chair (helm free look) the view comes from the rendering camera,
+            // not the walking camera controller (that one stays put).
+            var mainCam = Camera.main;
+            if (seated != "" && mainCam)
+            {
+                rot = (frame ? Quaternion.Inverse(frame.rotation) : Quaternion.identity) * mainCam.transform.rotation;
+                e = rot.eulerAngles;
+                pitch = e.x > 180f ? e.x - 360f : e.x;
+            }
 
             // What the crosshair is on (the thing E/F would use).
             var hover = G.Get(G.Get(lp, "raycastHandler"), "Current") as Component;
             string hoverName = hover ? G.Name(hover) : "";
             string hoverType = hover ? hover.GetType().Name : "";
             string hoverOwner = hover ? G.Name(hover.transform.parent) : "";
+            // The central computer has several sockets: say when it's the homunculus one.
+            var hoverSocket = G.Get(G.Get(hover, "SocketActor"), "Socket");
+            bool hoverHomunculusSocket = hoverSocket != null && HomunculusSockets.Contains(hoverSocket);
+            string hoverSocketId = hoverSocket is Component hsc && hsc && frame ? SocketId(hsc, frame) : "";
+
+            // What the player carries (left click picks up / puts into a socket).
+            var payload = G.Get(lp, "Payload") as Component;
+            string carrying = payload ? G.Name(payload) : "";
+
+            // Diagnostics: after void travel "yaw" (camera controller) was seen ~200° off the
+            // way W walks. The body's facing and the rendering camera, both in the ship frame,
+            // show which source stays right.
+            Quaternion inv = frame ? Quaternion.Inverse(frame.rotation) : Quaternion.identity;
+            float bodyYaw = (inv * lp.transform.rotation).eulerAngles.y;
+            float mainCamYaw = mainCam ? (inv * mainCam.transform.rotation).eulerAngles.y : -1f;
 
             bool onShip = false;
             try { onShip = isOnPlayerShip != null && (bool)isOnPlayerShip.Invoke(lp, null); } catch (Exception) { }
 
             Sender.SendAgent(Json.Obj("type", "player", "active", true,
                 "t", Time.realtimeSinceStartup,
-                "ship", shipName, "on_ship", onShip,
+                "ship", shipName, "on_ship", onShip, "in_hub", inHub,
                 "in_space", G.Get(lp, "IsInSpace") is bool sp && sp,
                 "pos", RawJson.Vec(pos), "yaw", e.y, "pitch", pitch,
-                "seated", seated,
-                "hover", hoverName, "hover_type", hoverType, "hover_parent", hoverOwner));
+                "body_yaw", bodyYaw, "main_cam_yaw", mainCamYaw,
+                "seated", seated, "terminal_open", terminalOpen, "in_clonetube", inCloneTube,
+                "carrying", carrying, "carrying_homunculus", IsHomunculus(payload),
+                "carrying_type", payload ? payload.GetType().Name : "",
+                "hover", hoverName, "hover_type", hoverType, "hover_parent", hoverOwner,
+                "hover_homunculus_socket", hoverHomunculusSocket, "hover_socket", hoverSocketId));
 
             // Chairs: a whole-scene search, so only when the ship changes, plus a slow
             // refresh (every 30 s) in case modules got built or the agent restarted.
@@ -634,29 +687,359 @@ namespace IsmoLink
             {
                 stationsFrame = frame;
                 StationsWanted = false;
-                nextStations = Time.unscaledTime + 30f;
+                nextStations = Time.unscaledTime + 5f;   // free chairs (hub) and the homunculus (ship) change often
                 SendStations(frame, shipName);
             }
+        }
+
+        /// <summary>
+        /// A chair's id, the same in the station list and in "seated": its module's name
+        /// on the ship; hub chairs have no module, so name + rounded position.
+        /// </summary>
+        static string ChairId(Component chair)
+        {
+            if (!chair) return "";
+            var module = G.Get(chair, "ConnectedModule") as Component;
+            if (module) return G.Name(module);
+            var p = chair.transform.position;
+            return G.Name(chair) + "@" + Mathf.RoundToInt(p.x) + "," + Mathf.RoundToInt(p.y) + "," + Mathf.RoundToInt(p.z);
+        }
+
+        /// <summary>Hub: the chairs of the mission start zones (sitting there takes the crew to the ship).</summary>
+        static HashSet<object> LaunchChairs()
+        {
+            var set = new HashSet<object>();
+            var zoneType = G.TypeByName("CG.Client.Quests.Behaviours.QuestStartZone");
+            if (zoneType == null) return set;
+            foreach (var zone in FindObjectsOfType(zoneType))
+                if (G.Get(zone, "takeoverChairs") is System.Collections.IEnumerable chairs)
+                    foreach (var ch in chairs)
+                        if (ch != null) set.Add(ch);
+            return set;
         }
 
         void SendStations(Transform frame, string shipName)
         {
             if (chairType == null) return;
+            // Ship: positions in the ship's frame, only its own chairs. Hub (no frame):
+            // world positions, every chair, launch chairs marked with whether they're free.
+            Func<Vector3, Vector3> local = v => frame ? frame.InverseTransformPoint(v) : v;
+            var launch = frame ? new HashSet<object>() : LaunchChairs();
             var items = new List<string>();
+            int occupied = 0;
             foreach (var o in FindObjectsOfType(chairType))
             {
-                if (!(o is Component c) || !c || c.transform.root != frame.root) continue;
+                if (!(o is Component c) || !c || (frame && c.transform.root != frame.root)) continue;
+                if (G.Get(o, "IsAvailable") is bool avail && !avail) occupied++;
                 var module = G.Get(o, "ConnectedModule") as Component;
                 var stand = G.Get(o, "UnseatedPoint") as Transform;
                 var clicker = G.Get(o, "Clicker") as Component;
                 items.Add(Json.Obj(
-                    "chair", G.Name(c), "chair_type", o.GetType().Name,
+                    "chair", frame ? G.Name(c) : ChairId(c), "chair_type", o.GetType().Name,
                     "module", module ? G.Name(module) : "", "module_type", module ? module.GetType().Name : "",
-                    "pos", RawJson.Vec(frame.InverseTransformPoint(c.transform.position)),
-                    "stand", stand ? RawJson.Vec(frame.InverseTransformPoint(stand.position)) : null,
-                    "clicker", clicker ? RawJson.Vec(frame.InverseTransformPoint(clicker.transform.position)) : null));
+                    "launch", launch.Contains(o), "free", !(G.Get(o, "IsAvailable") is bool av) || av,
+                    "pos", RawJson.Vec(local(c.transform.position)),
+                    "stand", stand ? RawJson.Vec(local(stand.position)) : null,
+                    "clicker", clicker ? RawJson.Vec(local(clicker.transform.position)) : null));
+            }
+            if (!frame) AddLoadoutTerminals(items);
+            else
+            {
+                AddHomunculusObjects(items, frame); AddVoidDrive(items, frame); AddHelm(items, frame, occupied);
+                AddPayloadObjects(items, frame); AddAstralMap(items, frame); AddGravityScoops(items, frame);
             }
             Sender.SendAgent(Json.Obj("type", "stations", "ship", shipName, "stations", RawJson.Array(items)));
+        }
+
+        static bool IsHomunculus(Component c) =>
+            c && (G.Name(c) + " " + c.GetType().Name).IndexOf("homunculus", StringComparison.OrdinalIgnoreCase) >= 0;
+
+        /// <summary>
+        /// Ship: the central computer's homunculus socket (full or empty) and every
+        /// homunculus on board, in the ship's frame. "Alus kuntoon" = carry one into the socket.
+        /// </summary>
+        /// <summary>The central computers' homunculus sockets (refreshed with the object list).</summary>
+        static readonly HashSet<object> HomunculusSockets = new HashSet<object>();
+
+        static void AddHomunculusObjects(List<string> items, Transform frame)
+        {
+            var inComputer = new HashSet<object>();
+            HomunculusSockets.Clear();
+            var compType = G.TypeByName("CG.Ship.Modules.CentralShipComputerModule");
+            if (compType != null)
+                foreach (var m in FindObjectsOfType(compType))
+                {
+                    if (!(m is Component mc) || !mc || mc.transform.root != frame.root) continue;
+                    var socket = G.Get(m, "HomunculusSocket") as Component;
+                    if (!socket) continue;
+                    HomunculusSockets.Add(socket);
+                    var held = G.Get(socket, "Payload") as Component;
+                    if (held) inComputer.Add(held);
+                    var p = frame.InverseTransformPoint(socket.transform.position);
+                    // The socket's own transform is at the computer's base (floor level);
+                    // aim where the homunculus actually sits in the cradle.
+                    var store = G.Get(socket, "CarryableStoreTransform") as Transform;
+                    var aimAt = store ? frame.InverseTransformPoint(store.position) : p;
+                    // Power: its switch (on the module's mediator) and whether it's on.
+                    var medType = G.TypeByName("CG.Client.Ship.Modules.Mediators.CentralShipComputerMediator");
+                    var mediator = medType != null ? mc.GetComponent(medType) : null;
+                    var sw = G.Get(mediator, "PowerSwitch") as Component;
+                    bool powered = G.Get(G.Get(G.Get(m, "ControlledPowerSystem"), "IsOn"), "Value") is bool pw && pw;
+                    items.Add(Json.Obj("kind", "computer_socket", "chair", "ComputerSocket@" + Mathf.RoundToInt(p.x) + "," + Mathf.RoundToInt(p.y) + "," + Mathf.RoundToInt(p.z),
+                        "module", "", "full", (bool)held, "held", held ? G.Name(held) : "", "powered", powered,
+                        "switch", sw ? RawJson.Vec(frame.InverseTransformPoint(sw.transform.position)) : null,
+                        "pos", RawJson.Vec(p), "stand", null, "clicker", RawJson.Vec(aimAt)));
+                }
+            var carryType = G.TypeByName("CG.Objects.CarryableObject");
+            if (carryType == null) return;
+            foreach (var o in FindObjectsOfType(carryType))
+            {
+                if (!(o is Component c) || !IsHomunculus(c)) continue;
+                var p = frame.InverseTransformPoint(c.transform.position);
+                items.Add(Json.Obj("kind", "homunculus", "chair", "Homunculus@" + Mathf.RoundToInt(p.x) + "," + Mathf.RoundToInt(p.y) + "," + Mathf.RoundToInt(p.z),
+                    "name", G.Name(c), "module", "", "in_computer", inComputer.Contains(c),
+                    "pos", RawJson.Vec(p), "stand", null, "clicker", RawJson.Vec(p)));
+            }
+        }
+
+        /// <summary>
+        /// Presses an astral map button for Ismo, like a click on it: only in the map he has
+        /// open himself, and only when the button currently does that (state PlotVector =
+        /// "set escape vector"). The button's own handler runs (sounds, confirm popup...).
+        /// </summary>
+        static void DoUiAction(string action)
+        {
+            if (action != "set_exit_vector") return;
+            var type = G.TypeByName("UI.AstralMap.AstralMapController");
+            if (type == null) return;
+            foreach (var c in FindObjectsOfType(type))
+            {
+                if (!(G.Get(c, "_localPlayerInTerminal") is bool open && open)) continue;
+                var display = G.Get(c, "_sectorDisplay");
+                if (display == null || G.Get(display, "_state")?.ToString() != "PlotVector") continue;
+                AccessTools.Method(display.GetType(), "ActionClicked")?.Invoke(display, null);
+                Plugin.Log.LogInfo("Ismo: set escape vector on the astral map");
+                return;
+            }
+        }
+
+        /// <summary>Ship: the astral map terminal (its clicker, whether it's open, what its button does).</summary>
+        static void AddAstralMap(List<string> items, Transform frame)
+        {
+            var type = G.TypeByName("UI.AstralMap.AstralMapController");
+            if (type == null) return;
+            foreach (var c in FindObjectsOfType(type))
+            {
+                var term = G.Get(c, "Terminal") as Component;
+                if (!term || term.transform.root != frame.root) continue;
+                var clicker = G.Get(term, "clicker") as Component;
+                if (!clicker) continue;
+                var p = frame.InverseTransformPoint(clicker.transform.position);
+                var state = G.Get(G.Get(c, "_sectorDisplay"), "_state");
+                items.Add(Json.Obj("kind", "astral_map", "chair", "AstralMap", "module", "",
+                    "clicker_name", G.Name(clicker), "map_state", state != null ? state.ToString() : "",
+                    "open", G.Get(c, "_localPlayerInTerminal") is bool o && o,
+                    "pos", RawJson.Vec(p), "stand", null, "clicker", RawJson.Vec(p)));
+            }
+        }
+
+        /// <summary>A socket's id: its position in the ship's frame (same in the object list and the crosshair).</summary>
+        static string SocketId(Component socket, Transform frame) =>
+            Key("Socket", frame.InverseTransformPoint(socket.transform.position));
+
+        static void AddSocket(List<string> items, Transform frame, string kind, Component socket, string owner)
+        {
+            if (!socket) return;
+            var held = G.Get(socket, "Payload") as Component;
+            var p = frame.InverseTransformPoint(socket.transform.position);
+            var store = G.Get(socket, "CarryableStoreTransform") as Transform;
+            var aim = store ? frame.InverseTransformPoint(store.position) : p;
+            items.Add(Json.Obj("kind", kind, "chair", SocketId(socket, frame), "module", "", "owner", owner,
+                "full", (bool)held, "held", held ? G.Name(held) : "", "held_type", held ? held.GetType().Name : "",
+                "pos", RawJson.Vec(p), "stand", null, "clicker", RawJson.Vec(aim)));
+        }
+
+        /// <summary>
+        /// Ship: the fabricator's output socket, every payload launcher's loading socket and
+        /// every shelf socket ("lataa ohjuksia": fabricator -> launcher, or shelf if it's full).
+        /// </summary>
+        static void AddPayloadObjects(List<string> items, Transform frame)
+        {
+            var fabType = G.TypeByName("CG.Ship.Modules.FabricatorModule");
+            if (fabType != null)
+                foreach (var m in FindObjectsOfType(fabType))
+                    if (m is Component mc && mc && mc.transform.root == frame.root)
+                        AddSocket(items, frame, "fabricator_socket", G.Get(m, "Socket") as Component, G.Name(mc));
+            var launcherType = G.TypeByName("CG.Ship.Modules.PayloadLauncher.PayloadLauncherModule");
+            if (launcherType != null)
+                foreach (var m in FindObjectsOfType(launcherType))
+                {
+                    if (!(m is Component mc) || !mc || mc.transform.root != frame.root) continue;
+                    if (!(G.Get(m, "Loaders") is System.Collections.IEnumerable loaders)) continue;
+                    foreach (var loader in loaders)
+                        if (G.Get(G.Get(loader, "socketProvider"), "Sockets") is System.Collections.IEnumerable socks)
+                            foreach (var sock in socks)
+                                AddSocket(items, frame, "launcher_socket", sock as Component, Key(G.Name(mc), frame.InverseTransformPoint(mc.transform.position)));
+                }
+            var shelfType = G.TypeByName("CG.Ship.Hull.CarryablesShelf");
+            if (shelfType != null)
+                foreach (var m in FindObjectsOfType(shelfType))
+                {
+                    if (!(m is Component mc) || !mc || mc.transform.root != frame.root) continue;
+                    if (G.Get(m, "CarryablesSockets") is System.Collections.IEnumerable socks)
+                        foreach (var sock in socks)
+                            AddSocket(items, frame, "shelf_socket", sock as Component, G.Name(mc));
+                }
+            // Missiles lying loose on the ship (dropped, not in a socket or in anyone's hands).
+            foreach (var tn in new[] { "Payload", "Code.Gameplay.Carryables.PayloadBattery" })
+            {
+                var payloadType = G.TypeByName(tn);
+                if (payloadType == null) continue;
+                foreach (var m in FindObjectsOfType(payloadType))
+                {
+                    if (!(m is Component pc) || !pc || G.Get(m, "Carrier") != null) continue;
+                    var lp = frame.InverseTransformPoint(pc.transform.position);
+                    if (pc.transform.root != frame.root && lp.magnitude > 40f) continue;
+                    var aim = lp;
+                    var r = pc.GetComponentInChildren<Renderer>();
+                    if (r) aim = frame.InverseTransformPoint(r.bounds.center);
+                    items.Add(Json.Obj("kind", "loose_missile", "chair", Key("Missile", lp), "module", "",
+                        "full", true, "held", G.Name(pc), "held_type", m.GetType().Name,
+                        "pos", RawJson.Vec(lp), "stand", null, "clicker", RawJson.Vec(aim)));
+                }
+            }
+        }
+
+        /// <summary>A module's power switch: on its mediator (same object or a child).</summary>
+        static Component ModuleSwitch(Component module)
+        {
+            // Prefer the mediator of exactly this module: the helm has other modules'
+            // switches (cruise control...) on the same console.
+            foreach (var b in module.GetComponentsInChildren<MonoBehaviour>(true))
+                if (b && ReferenceEquals(G.Get(b, "Module"), module) && G.Get(b, "PowerSwitch") is Component sw && sw) return sw;
+            foreach (var b in module.GetComponentsInParent<MonoBehaviour>(true))
+                if (b && ReferenceEquals(G.Get(b, "Module"), module) && G.Get(b, "PowerSwitch") is Component sw && sw) return sw;
+            foreach (var b in module.GetComponentsInChildren<MonoBehaviour>(true))
+                if (b && G.Get(b, "PowerSwitch") is Component sw && sw) return sw;
+            foreach (var b in module.GetComponentsInParent<MonoBehaviour>(true))
+                if (b && G.Get(b, "PowerSwitch") is Component sw && sw) return sw;
+            return null;
+        }
+
+        static string Key(string name, Vector3 p) =>
+            name + "@" + Mathf.RoundToInt(p.x) + "," + Mathf.RoundToInt(p.y) + "," + Mathf.RoundToInt(p.z);
+
+        /// <summary>Ship: the void drive (power, switch, jump charge) and each engine's charge lever.</summary>
+        static void AddVoidDrive(List<string> items, Transform frame)
+        {
+            var type = G.TypeByName("CG.Ship.Modules.VoidDriveModule");
+            if (type == null) return;
+            foreach (var m in FindObjectsOfType(type))
+            {
+                if (!(m is Component mc) || !mc || mc.transform.root != frame.root) continue;
+                var p = frame.InverseTransformPoint(mc.transform.position);
+                var sw = ModuleSwitch(mc);
+                bool on = G.Get(G.Get(G.Get(m, "PowerDrain"), "IsOn"), "Value") is bool o && o;
+                bool powered = G.Get(m, "IsPowered") is bool pw && pw;
+                float charge = G.Get(m, "JumpCharge") is float c ? c : 0f;
+                items.Add(Json.Obj("kind", "void_drive", "chair", Key("VoidDrive", p), "module", "",
+                    "on", on, "powered", powered, "charge", charge,
+                    "switch", sw ? RawJson.Vec(frame.InverseTransformPoint(sw.transform.position)) : null,
+                    "pos", RawJson.Vec(p), "stand", null, "clicker", RawJson.Vec(p)));
+                var engines = G.Get(m, "Engines") as Array;
+                var states = G.Get(m, "EngineChargingStates") as bool[];
+                if (engines == null) continue;
+                for (int i = 0; i < engines.Length; i++)
+                {
+                    var lever = G.Get(engines.GetValue(i), "ChargeLever") as Component;
+                    if (!lever) continue;
+                    var lp = frame.InverseTransformPoint(lever.transform.position);
+                    float leverPos = G.Get(lever, "LeverPosition") is float f ? f : 0f;
+                    items.Add(Json.Obj("kind", "void_lever", "chair", Key("VoidLever", lp), "module", "",
+                        "index", i, "charging", states != null && i < states.Length && states[i],
+                        "lever_pos", leverPos, "pullable", G.Get(lever, "IsPullable") is bool pu && pu,
+                        "pos", RawJson.Vec(lp), "stand", null, "clicker", RawJson.Vec(lp)));
+                }
+            }
+        }
+
+        /// <summary>Ship: each gravity scoop ("imu"): on/off and its power switch.</summary>
+        static void AddGravityScoops(List<string> items, Transform frame)
+        {
+            var type = G.TypeByName("CG.Ship.Modules.GravityScoopModule");
+            if (type == null) return;
+            foreach (var m in FindObjectsOfType(type))
+            {
+                if (!(m is Component mc) || !mc || mc.transform.root != frame.root) continue;
+                var p = frame.InverseTransformPoint(mc.transform.position);
+                var sw = ModuleSwitch(mc);
+                bool on = G.Get(G.Get(G.Get(m, "PowerDrain"), "IsOn"), "Value") is bool o && o;
+                bool powered = G.Get(m, "IsPowered") is bool pw && pw;
+                items.Add(Json.Obj("kind", "gravity_scoop", "chair", Key("GravityScoop", p), "module", G.Name(mc),
+                    "on", on, "powered", powered,
+                    "switch_name", sw ? G.Name(sw) : "",
+                    "switch", sw ? RawJson.Vec(frame.InverseTransformPoint(sw.transform.position)) : null,
+                    "pos", RawJson.Vec(p), "stand", null, "clicker", RawJson.Vec(p)));
+            }
+        }
+
+        /// <summary>
+        /// Ship: the helm (power, its switch, the void jump lever), the void jump state and
+        /// how many of the crew sit in a chair or turret (for "valonnopeuteen").
+        /// </summary>
+        static void AddHelm(List<string> items, Transform frame, int occupied)
+        {
+            var type = G.TypeByName("CG.Ship.Modules.Helm");
+            if (type == null) return;
+            foreach (var m in FindObjectsOfType(type))
+            {
+                if (!(m is Component mc) || !mc || mc.transform.root != frame.root) continue;
+                var p = frame.InverseTransformPoint(mc.transform.position);
+                var sw = ModuleSwitch(mc);
+                var lever = G.Get(m, "VoidJumpLever") as Component;
+                bool on = G.Get(G.Get(G.Get(m, "PowerDrain"), "IsOn"), "Value") is bool o && o;
+                bool powered = G.Get(m, "IsPowered") is bool pw && pw;
+                var engineType = G.TypeByName("Gameplay.Ship.ShipEngine") ?? G.TypeByName("ShipEngine");
+                var engine = engineType != null ? frame.root.GetComponentInChildren(engineType, true) : null;
+                bool engineOn = G.Get(engine, "IsPowered") is bool ep && ep;
+                bool engineSwitchedOn = G.Get(G.Get(G.Get(engine, "PowerDrain"), "IsOn"), "Value") is bool eo && eo;
+                var engineSw = engine ? ModuleSwitch(engine) : null;
+                var jumpType = G.TypeByName("Gameplay.Ship.VoidJump.VoidJumpSystem");
+                var jump = jumpType != null ? frame.root.GetComponentInChildren(jumpType, true) : null;
+                var state = G.Get(jump, "ActiveState");
+                var room = G.Static("Photon.Pun.PhotonNetwork", "CurrentRoom");
+                int players = G.Get(room, "PlayerCount") is byte pc ? pc : 1;
+                items.Add(Json.Obj("kind", "helm", "chair", "Helm", "module", G.Name(mc),
+                    "on", on, "powered", powered, "engine_powered", engineOn,
+                    "jump_state", state != null ? state.GetType().Name : "",
+                    "switch_name", sw ? G.Name(sw) : "", "lever_name", lever ? G.Name(lever) : "",
+                    "engine_found", (bool)engine, "engine_on", engineSwitchedOn,
+                    "engine_switch", engineSw ? RawJson.Vec(frame.InverseTransformPoint(engineSw.transform.position)) : null,
+                    "engine_switch_name", engineSw ? G.Name(engineSw) : "",
+                    "players", players, "seated_count", occupied,
+                    "switch", sw ? RawJson.Vec(frame.InverseTransformPoint(sw.transform.position)) : null,
+                    "lever", lever ? RawJson.Vec(frame.InverseTransformPoint(lever.transform.position)) : null,
+                    "pos", RawJson.Vec(p), "stand", null, "clicker", RawJson.Vec(p)));
+            }
+        }
+
+        /// <summary>Hub: the personal loadout terminals, as their screen's click target (world space).</summary>
+        static void AddLoadoutTerminals(List<string> items)
+        {
+            var type = G.TypeByName("UI.PersonalLoadout.PersonalLoadoutTerminal");
+            if (type == null) return;
+            foreach (var o in FindObjectsOfType(type))
+            {
+                var clicker = G.Get(G.Get(o, "TerminalScreen"), "interactClicker") as Component;
+                if (!clicker) continue;   // the logbook copy has no world screen
+                var p = clicker.transform.position;
+                items.Add(Json.Obj(
+                    "kind", "terminal", "terminal_type", "personal_loadout",
+                    "chair", "Terminal@" + Mathf.RoundToInt(p.x) + "," + Mathf.RoundToInt(p.y) + "," + Mathf.RoundToInt(p.z),
+                    "chair_type", "PersonalLoadoutTerminal", "module", "", "module_type", "",
+                    "pos", RawJson.Vec(p), "stand", null, "clicker", RawJson.Vec(p),
+                    "facing", RawJson.Vec(clicker.transform.forward)));
+            }
         }
     }
 }

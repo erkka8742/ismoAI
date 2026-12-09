@@ -5,7 +5,6 @@ __pycache__/
 venv/
 voidcrew_mod/bin/
 voidcrew_mod/obj/
-ship_cache/
 .decompiled/
 # runtime files
 *.log

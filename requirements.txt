@@ -19,7 +19,3 @@ python-dotenv
 # and Node or Deno for YouTube's JS challenges). Song picked by openai/gpt-6-luna
 # via OpenRouter (override with SONG_MODEL).
 yt-dlp[default]
-
-# Ship computer (ship_computer.py): Qwen Omni realtime over WebSocket when
-# DASHSCOPE_API_KEY + DASHSCOPE_WORKSPACE_ID are set, else openai/gpt-audio-mini via OpenRouter.
-websockets
