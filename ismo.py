@@ -203,9 +203,19 @@ if not OPENROUTER_API_KEY:
 # d1.3-ultra beat Jev 1.14 on Finnish line picks at half the cost (Dec 2026 benchmark).
 DECISION_MODEL = os.environ.get("DECISION_MODEL", "liquid/d1.3-ultra")
 DECISION_URL = "https://openrouter.ai/api/alpha/decisions"
-DECISION_MAX_LINES = 2        # play at most this many lines per reply
+DECISION_MAX_LINES = 3        # play at most this many lines per reply
 DECISION_MAX_OPTIONS = 255    # API limit per choice question; more lines -> random subset
-DECISION_EXTRA_MIN_P = 0.25   # a 2nd line must be at least this probable
+# Multi-line replies: with the first line, the model also picks how many lines
+# the reply needs (1-3). Each extra line is then chosen as a follow-up to what
+# he already said (its own call, made while the previous clip plays).
+REPLY_LENGTH_CRITERIA = {
+    "1": "Yksi repliikki riittää: lyhyt kuittaus, tervehdys, kyllä/ei-vastaus tai nopea reaktio.",
+    "2": "Kaksi repliikkiä: hänellä on sanottavaa enemmän, esimerkiksi vastaus ja perään "
+         "kommentti, vastakysymys, uhkaus tai tunteenpurkaus.",
+    "3": "Kolme repliikkiä: iso tunnereaktio, kova suuttumus tai innostus, tai tilanne, "
+         "jossa hän selittää tai paasaa pidempään.",
+}
+REPLY_STOP = "stop"           # follow-up option: the reply is already complete
 
 # Speech-to-text, also through OpenRouter. Synchronous: the sink cuts
 # utterances itself (see StreamSink) and sends each one as a WAV clip.
@@ -266,7 +276,7 @@ class Character:
         }
         # Lines said recently aren't offered again for a while, so endless
         # banter doesn't loop on the same few clips (Seppo only has a dozen).
-        self.recent = collections.deque(maxlen=4)
+        self.recent = collections.deque(maxlen=6)   # ~2 replies (a reply can be 3 lines)
 
 ISMO = Character("Ismo", "Ismon", "voice_lines", "prompt.txt",
                  ["ismo", "isma", "ismoo", "ismaa", "osmo", "osmoo"])
@@ -674,14 +684,13 @@ def respond(char, question=None, max_lines=DECISION_MAX_LINES):
     """Picks voice lines for the character and queues them for playback.
 
     question overrides what the decision model is asked (default: the best
-    reply to the latest message).
+    reply to the latest message). Each line is queued as soon as it's
+    picked, so follow-up lines are chosen while the first one plays.
     """
     try:
-        indexes = pick_lines_decision(char, question, max_lines)
+        pick_lines_decision(char, question, max_lines, on_pick=lambda i: play_lines(char, [i]))
     except Exception as e:
         print(f"LLM Error ({char.name}): {e}")
-        return
-    play_lines(char, indexes)
 
 def _decide(state, questions):
     """POSTs to the OpenRouter Decisions API and returns its answers dict."""
@@ -721,32 +730,82 @@ def reply_question(char, question=None):
         f"Mikä {char.genitive} repliikki sopii parhaiten "
         "vastaukseksi keskustelun viimeiseen viestiin?"
     ))
-    options = char.options
-    keys = [k for k in options if k not in char.recent]
-    if len(keys) > DECISION_MAX_OPTIONS:
+    return {"type": "choice", "instructions": instructions, "criteria": _line_criteria(char)}
+
+def _line_criteria(char, exclude=(), reserve=0):
+    """char's lines as choice options, minus recent/excluded ones, at most
+    DECISION_MAX_OPTIONS - reserve of them ("!...!" lines always kept)."""
+    keys = [k for k in char.options if k not in char.recent and k not in exclude]
+    room = DECISION_MAX_OPTIONS - reserve
+    if len(keys) > room:
         pinned = [k for k in keys if char.lines[int(k[1:]) - 1].startswith("!")]
         rest = [k for k in keys if k not in pinned]
-        keys = pinned + random.sample(rest, DECISION_MAX_OPTIONS - len(pinned))
-    return {"type": "choice", "instructions": instructions,
-            "criteria": {k: options[k] for k in keys}}
+        keys = pinned + random.sample(rest, room - len(pinned))
+    return {k: char.options[k] for k in keys}
 
-def reply_picks(char, answer, max_lines=DECISION_MAX_LINES):
-    """0-based char.lines indexes from a reply answer: the winner, plus a
-    runner-up if it's also likely. Logs it and adds it to the conversation."""
-    ranked = _ranked(answer)
-    picks = [k for k, p in ranked[:max_lines]
-             if k == ranked[0][0] or p >= DECISION_EXTRA_MIN_P]
+def length_question(char):
+    """The decision-model question "how many lines does this reply need?"."""
+    return {"type": "choice", "criteria": REPLY_LENGTH_CRITERIA, "instructions": (
+        f"{char.persona}\n\nKuinka monella repliikillä {char.name} vastaa keskustelun "
+        "viimeiseen viestiin? Useimmiten yksi riittää; useampi vain, kun hänellä on "
+        "oikeasti enemmän sanottavaa.")}
+
+def followup_question(char, said):
+    """The decision-model question "which line continues what he just said?"."""
+    criteria = {REPLY_STOP: "Ei jatketa: vastaus on jo valmis, lisärepliikki olisi turha tai toistoa."}
+    criteria.update(_line_criteria(char, exclude=said, reserve=1))
+    spoken = " ".join(char.options[k] for k in said)
+    return {"type": "choice", "criteria": criteria, "instructions": (
+        f"{char.persona}\n\n{char.name} aloitti juuri vastauksensa keskustelun viimeiseen "
+        f"viestiin sanomalla: \"{spoken}\". Mikä {char.genitive} repliikki jatkaa tätä "
+        "vastausta luontevimmin samassa puheenvuorossa? Valitse repliikki, joka tuo jotain "
+        "uutta (ei samaa asiaa toisin sanoin), tai 'stop', jos vastaus on jo valmis.")}
+
+def reply_picks(char, answer, max_lines=DECISION_MAX_LINES, length_answer=None, on_pick=None):
+    """0-based char.lines indexes for a reply: the answer's winner, then (if
+    length_answer asks for more) follow-up lines picked one by one. on_pick(index)
+    is called as each line is chosen. Logs it and adds it to the conversation."""
+    first, p = _ranked(answer)[0]
+    want = 1
+    if max_lines > 1 and length_answer:
+        try:
+            want = max(1, min(max_lines, int(_ranked(length_answer)[0][0])))
+        except (TypeError, ValueError):
+            pass
+    picks, probs = [first], [p]
+    if on_pick:
+        on_pick(int(first[1:]) - 1)
+    state = "\n".join(conversation[-8:])
+    while len(picks) < want:
+        said_so_far = " ".join(char.options[k] for k in picks)
+        try:
+            ans = _decide(f"{state}\n{char.name}: {said_so_far}",
+                          {"next": followup_question(char, picks)})["next"]
+        except Exception as e:
+            print(f"LLM Error ({char.name}, follow-up): {e}")
+            break
+        k, p = _ranked(ans)[0]
+        if k == REPLY_STOP or k in picks or k not in char.options:
+            break
+        picks.append(k)
+        probs.append(p)
+        if on_pick:
+            on_pick(int(k[1:]) - 1)
     char.recent.extend(picks)
     said = [char.options[k] for k in picks]
-    print(f"{char.name}: {said} (p={[round(p, 2) for k, p in ranked[:len(picks)]]})")
+    print(f"{char.name}: {said} (p={[round(p, 2) for p in probs]}, wanted {want})")
     conversation.append(f"{char.name}: {' '.join(said)}")
     return [int(k[1:]) - 1 for k in picks]
 
-def pick_lines_decision(char, question=None, max_lines=DECISION_MAX_LINES):
+def pick_lines_decision(char, question=None, max_lines=DECISION_MAX_LINES, on_pick=None):
     """Asks the decision model (OpenRouter Decisions API) which of the
-    character's lines best answers the latest message in the conversation."""
-    answer = _decide("\n".join(conversation[-8:]), {"reply": reply_question(char, question)})["reply"]
-    return reply_picks(char, answer, max_lines)
+    character's lines best answer the latest message in the conversation
+    (and, if max_lines > 1, how many lines the reply needs)."""
+    questions = {"reply": reply_question(char, question)}
+    if max_lines > 1:
+        questions["length"] = length_question(char)
+    answers = _decide("\n".join(conversation[-8:]), questions)
+    return reply_picks(char, answers["reply"], max_lines, answers.get("length"), on_pick)
 
 def play_lines(char, indexes):
     for index in indexes:
@@ -794,7 +853,8 @@ def ismo_turn():
         "'aluskunta', 'alus kunto') tarkoittaa alus kuntoon -tehtävää, 'Ismo alukseen' tarkoittaa "
         "mene alukseen, 'Ismo ruoriin' tarkoittaa mene ruoriin.")}
     try:
-        answers = _decide("\n".join(conversation[-8:]), {"action": action_q, "reply": reply_question(ISMO)})
+        answers = _decide("\n".join(conversation[-8:]), {"action": action_q, "reply": reply_question(ISMO),
+                                                          "length": length_question(ISMO)})
     except Exception as e:
         print(f"LLM Error (Ismo): {e}")
         return
@@ -811,7 +871,8 @@ def ismo_turn():
         else:
             watch_task({"kind": "_none"})   # cancels any older wait
         return
-    play_lines(ISMO, reply_picks(ISMO, answers["reply"]))
+    reply_picks(ISMO, answers["reply"], length_answer=answers.get("length"),
+                on_pick=lambda i: play_lines(ISMO, [i]))
 
 # --- 6. AUDIO PLAYBACK ---
 # Queue items are voice-line paths (str) or songs: ("song", path, title).
