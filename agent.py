@@ -23,6 +23,7 @@ import sys
 import json
 import math
 import time
+import random
 import glob
 import heapq
 import threading
@@ -72,6 +73,17 @@ TELEMETRY_HZ_ACTIVE = 10   # mod send rate while recording / walking
 TELEMETRY_HZ_LEARN = 5     # while the user walks around the ship (passive map learning)
 TELEMETRY_HZ_IDLE = 2      # otherwise (keeps the game's FPS cost low)
 SIT_TIMEOUT_S = 4.0
+
+# Idle life: when Ismo has had no task for IDLE_AFTER_S (and nobody is walking him
+# around by hand), he strolls to random nearby spots on the map, looks around and
+# plays random emotes, until the next command. Not while seated at a post, carrying
+# something, at a terminal or in space. IDLE=0 in .env turns it off.
+IDLE = os.environ.get("IDLE", "1") != "0"
+IDLE_AFTER_S = float(os.environ.get("IDLE_AFTER_S", "25"))   # quiet this long before the first idle action
+IDLE_GAP_S = (6.0, 20.0)        # random pause between idle actions
+IDLE_AFTER_STOP_S = 120.0       # after "Ismo seis", stay put this long
+IDLE_WANDER_M = (3.0, 12.0)     # stroll this far (horizontally, same floor)
+IDLE_WEIGHTS = {"wander": 5, "emote": 3, "look": 2}
 
 # --- Shared state (written by the HTTP thread, read by the navigator) ---------
 
@@ -1213,6 +1225,39 @@ class Navigator:
         finally:
             self._release()
 
+    def wander(self):
+        """Idle stroll: walks (no running) to a random known spot nearby on the same floor."""
+        p, _, sh = snapshot()
+        if not fresh(p) or not p.get("pos"):
+            return "ei telemetriaa"
+        if nav.ship != sh:
+            nav.reload(sh)
+        lo, hi = IDLE_WANDER_M
+        cands = [i for i in nav.near(p["pos"], hi, 1.0) if _hdist(nav.nodes[i], p["pos"]) >= lo]
+        random.shuffle(cands)
+        goal = next((nav.nodes[i] for i in cands[:8] if nav.path(p["pos"], nav.nodes[i]) is not None), None)
+        if goal is None:
+            return "ei paikkaa minne kävellä"
+        self.stop()
+        gi.stop()
+        self._cancel.clear()
+        self._thread = threading.Thread(target=self._run_wander, args=(list(goal),), daemon=True)
+        self._thread.start()
+        return f"kävelee {_hdist(goal, p['pos']):.0f} m"
+
+    def _run_wander(self, goal):
+        try:
+            self.status = "idle walk"
+            if not calib.get("px_per_deg") or calib.get("version") != CALIB_VERSION:
+                calibrate()
+            if self._walk_to(goal, "idle walk", run=False):
+                self.status = "idle"
+        except Exception as e:
+            self.status = f"error: {e}"
+            print(f"[AGENT] Idle walk error: {e}")
+        finally:
+            self._release()
+
     def use_terminal(self, run=None):
         """Walks to the nearest personal loadout terminal and opens it."""
         p, sts, _ = snapshot()
@@ -2279,9 +2324,17 @@ navigator = Navigator()
 # --- Commands --------------------------------------------------------------------
 
 
+_last_command_at = 0.0      # monotonic; any command pauses idle life
+_idle_paused_until = 0.0    # "seis": stand still for a while
+
+
 def handle_command(cmd):
     """Runs one command dict (from available_actions). Returns a short status text."""
+    global _last_command_at, _idle_paused_until
     kind = cmd.get("kind")
+    _last_command_at = time.monotonic()
+    if kind == "stop":
+        _idle_paused_until = _last_command_at + IDLE_AFTER_STOP_S
     if kind == "goto":
         return navigator.goto(cmd["station"], cmd.get("run") or NAV_RUN)
     if kind == "goto_place":
@@ -2315,6 +2368,67 @@ def handle_command(cmd):
     elif navigator.busy():
         navigator.stop()      # a manual move overrides navigation
     return gi.run(cmd)
+
+
+def _idle_blocked(p):
+    """Why Ismo shouldn't do idle things right now ('' = he may)."""
+    if not IDLE:
+        return "off"
+    if recorder.on:
+        return "recording"
+    if navigator.busy() or gi.moving() or _tube_busy:
+        return "busy"
+    if not fresh(p, 3.0) or not p.get("pos"):
+        return "no telemetry"
+    if not p.get("on_ship") or p.get("in_space"):
+        return "not walkable"
+    if p.get("seated") or p.get("terminal_open") or p.get("carrying") or p.get("in_clonetube"):
+        return "occupied"
+    if not gi.game_in_front():
+        return "game not in front"
+    return ""
+
+
+def _idle_loop():
+    """Background: random strolls, look-arounds and emotes while Ismo has no task."""
+    next_at = time.monotonic() + IDLE_AFTER_S
+    last_busy = 0.0             # last time our own action was running
+    user_moved_at = 0.0         # last time someone else moved the character
+    while True:
+        time.sleep(1.0)
+        now = time.monotonic()
+        if navigator.busy() or gi.moving():
+            last_busy = now
+            next_at = max(next_at, now + IDLE_GAP_S[0])
+            continue
+        # Movement we didn't cause (a person playing the character): leave him be.
+        if now < _user_walking_until - 0.5 and now - last_busy > 3.0:
+            user_moved_at = now
+        p, _, _ = snapshot()
+        why = _idle_blocked(p)
+        quiet_from = max(_last_command_at, user_moved_at) + IDLE_AFTER_S
+        if why or now < max(next_at, quiet_from, _idle_paused_until):
+            continue
+        kinds = list(IDLE_WEIGHTS)
+        kind = random.choices(kinds, weights=[IDLE_WEIGHTS[k] for k in kinds])[0]
+        try:
+            if kind == "wander":
+                result = navigator.wander()
+                if result.startswith("ei "):        # nowhere to go: do something else
+                    kind, result = "emote", None
+            if kind == "emote":
+                wheel = random.random() < 0.75
+                direction = random.choice([0, 60, 120, 180, 240, 300]) if wheel else None
+                gi.emote(direction)
+                result = f"emote {'wheel ' + str(direction) + '°' if wheel else 'default'}"
+            elif kind == "look":
+                deg = random.choice([-1, 1]) * random.uniform(30, 120)
+                result = gi.run({"kind": "turn", "degrees": deg, "desc": f"{deg:+.0f}°"})
+            print(f"[AGENT] Idle: {kind}: {result}")
+        except Exception as e:
+            print(f"[AGENT] Idle {kind} failed: {e}")
+        last_busy = time.monotonic()
+        next_at = last_busy + random.uniform(*IDLE_GAP_S)
 
 
 def save_place(name):
@@ -2420,6 +2534,9 @@ def start():
     server = ThreadingHTTPServer((AGENT_BIND, AGENT_PORT), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"[AGENT] Listening on {AGENT_BIND}:{AGENT_PORT}")
+    threading.Thread(target=_idle_loop, daemon=True).start()
+    print(f"[AGENT] Idle life {'on' if IDLE else 'off (IDLE=0)'}" +
+          (f": strolls and emotes after {IDLE_AFTER_S:.0f} s without a task" if IDLE else ""))
 
 
 def send_command(url, cmd, timeout=3.0):

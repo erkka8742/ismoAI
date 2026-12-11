@@ -161,6 +161,28 @@ nothing while in the hub.
 
 Commit `nav/Hub/` to share the hub map between the computers.
 
+## 6. Idle life
+
+When Ismo has had no task for 25 seconds, the agent lets him live a little: he
+strolls (walks, never runs) to random spots 3–12 m away on the learned map, looks
+around, and plays emotes. About three in four emotes are a random pick from the
+character's emote wheel, the rest the default emote. Any voice command interrupts it.
+After **"Ismo seis"** he stands still for 2 minutes. He stays put while seated at a
+post, carrying something, at a terminal, in space, while the game isn't in front, or
+while someone walks the character by hand.
+
+Settings in the Mac's `.env`:
+
+```ini
+IDLE=0              # turn idle life off
+IDLE_AFTER_S=25     # seconds without a task before he starts
+EMOTE_KEY=v         # the game's emote key (Controls: "Salute"), if you rebound it
+EMOTE_WHEEL_PX=220  # how far the cursor moves out to pick a wheel emote
+```
+
+The agent prints `[AGENT] Idle: wander/emote/look ...` for each thing he does. If wheel
+emotes never play (only the default one does), raise `EMOTE_WHEEL_PX`.
+
 ## Troubleshooting
 
 - **`ohitettu: 'Void Crew' ei ole edessä`**: the agent doesn't think the game is in

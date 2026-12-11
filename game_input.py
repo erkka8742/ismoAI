@@ -12,6 +12,9 @@ Env:
   MOVE_WINDOW      window title / app name to require in front (default "Void Crew";
                    on a Mac also "wine"; several with "|"; empty = any window)
   TURN_PIXELS_90   mouse movement for a 90° turn in the "käänny" actions (default 600)
+  EMOTE_KEY        the game's emote key ("Salute" in its controls; default "v"): a tap plays
+                   the default emote, holding it opens the emote wheel
+  EMOTE_WHEEL_PX   how far to move the cursor out from the wheel's centre to pick (default 220)
 """
 import os
 import sys
@@ -21,6 +24,8 @@ import threading
 
 MOVE_WINDOW = os.environ.get("MOVE_WINDOW", "Void Crew")
 TURN_PIXELS_90 = int(os.environ.get("TURN_PIXELS_90", "600"))
+EMOTE_KEY = os.environ.get("EMOTE_KEY", "v").strip().lower()
+EMOTE_WHEEL_PX = int(os.environ.get("EMOTE_WHEEL_PX", "220"))
 
 # --- Sending input: one backend per OS ----------------------------------------
 #
@@ -29,7 +34,7 @@ TURN_PIXELS_90 = int(os.environ.get("TURN_PIXELS_90", "600"))
 
 _IS_WINDOWS = sys.platform == "win32"
 _IS_MAC = sys.platform == "darwin"
-KEY_NAMES = ("w", "a", "s", "d", "space", "shift", "e", "f", "r", "q", "ctrl", "tab")
+KEY_NAMES = ("w", "a", "s", "d", "space", "shift", "e", "f", "r", "q", "ctrl", "tab", "v")
 
 if _IS_WINDOWS:
     # SendInput with hardware scan codes, which Unity reads like a real keyboard.
@@ -68,9 +73,9 @@ if _IS_WINDOWS:
 
     # Scan codes (set 1) for sending; virtual keys for reading what the user holds.
     _SCAN = {"w": 0x11, "a": 0x1E, "s": 0x1F, "d": 0x20, "space": 0x39, "shift": 0x2A,
-             "e": 0x12, "f": 0x21, "r": 0x13, "q": 0x10, "ctrl": 0x1D, "tab": 0x0F}
+             "e": 0x12, "f": 0x21, "r": 0x13, "q": 0x10, "ctrl": 0x1D, "tab": 0x0F, "v": 0x2F}
     _VK = {"w": 0x57, "a": 0x41, "s": 0x53, "d": 0x44, "space": 0x20, "shift": 0xA0,
-           "e": 0x45, "f": 0x46, "r": 0x52, "q": 0x51, "ctrl": 0xA2, "tab": 0x09,
+           "e": 0x45, "f": 0x46, "r": 0x52, "q": 0x51, "ctrl": 0xA2, "tab": 0x09, "v": 0x56,
            "lmb": 0x01, "rmb": 0x02}
 
     def _send(*inputs):
@@ -84,6 +89,10 @@ if _IS_WINDOWS:
 
     def _mouse_move(dx, dy=0):
         _send(INPUT(type=INPUT_MOUSE, u=_INPUTUNION(mi=MOUSEINPUT(int(dx), int(dy), 0, MOUSEEVENTF_MOVE, 0, 0))))
+
+    def _pointer_move(dx, dy=0):
+        # With the cursor shown (a wheel menu open), relative moves move the cursor too.
+        _mouse_move(dx, dy)
 
     def _mouse_button(up=False):
         flag = MOUSEEVENTF_LEFTUP if up else MOUSEEVENTF_LEFTDOWN
@@ -106,7 +115,7 @@ elif _IS_MAC:
 
     # macOS virtual key codes (ANSI layout positions, so WASD stays WASD on any layout).
     _MACKEY = {"w": 13, "a": 0, "s": 1, "d": 2, "space": 49, "shift": 56,
-               "e": 14, "f": 3, "r": 15, "q": 12, "ctrl": 59, "tab": 48}
+               "e": 14, "f": 3, "r": 15, "q": 12, "ctrl": 59, "tab": 48, "v": 9}
     _src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
     _held_flags = set()
 
@@ -132,6 +141,17 @@ elif _IS_MAC:
         # turns the delta into raw mouse movement while the game captures the cursor.
         here = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
         ev = Quartz.CGEventCreateMouseEvent(_src, Quartz.kCGEventMouseMoved, here, Quartz.kCGMouseButtonLeft)
+        Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaX, int(dx))
+        Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaY, int(dy))
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+
+    def _pointer_move(dx, dy=0):
+        # Moves the visible cursor itself (a wheel menu open): _mouse_move only
+        # carries a delta at the same spot, which the game reads as looking around.
+        here = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+        to = Quartz.CGPointMake(here.x + dx, here.y + dy)
+        Quartz.CGWarpMouseCursorPosition(to)
+        ev = Quartz.CGEventCreateMouseEvent(_src, Quartz.kCGEventMouseMoved, to, Quartz.kCGMouseButtonLeft)
         Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaX, int(dx))
         Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaY, int(dy))
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
@@ -173,6 +193,9 @@ else:
         pass
 
     def _mouse_move(dx, dy=0):
+        pass
+
+    def _pointer_move(dx, dy=0):
         pass
 
     def _mouse_button(up=False):
@@ -217,6 +240,39 @@ def mouse_click(hold_s=0.08):
     _mouse_button()
     time.sleep(hold_s)
     _mouse_button(up=True)
+    return True
+
+
+def emote(direction_deg=None):
+    """Plays an emote. direction_deg None: a tap of EMOTE_KEY (the default emote).
+    Otherwise holds the key to open the emote wheel (6 emotes from the character's
+    loadout), moves the cursor out that way from the centre (0 = up, clockwise) and
+    lets go, which plays the emote under the cursor. Blocks ~1 s. False if the game
+    isn't in front."""
+    import math
+    if not _SUPPORTED or not game_in_front():
+        return False
+    if direction_deg is None:
+        _press([EMOTE_KEY])
+        time.sleep(0.1)
+        _press([EMOTE_KEY], up=True)
+        return True
+    _press([EMOTE_KEY])
+    try:
+        time.sleep(0.3)      # the wheel opens and the cursor appears at its centre
+        rad = math.radians(direction_deg)
+        tx, ty = EMOTE_WHEEL_PX * math.sin(rad), -EMOTE_WHEEL_PX * math.cos(rad)   # screen y grows down
+        steps, done_x, done_y = 10, 0, 0
+        for i in range(1, steps + 1):
+            if not game_in_front():
+                break
+            x, y = round(tx * i / steps), round(ty * i / steps)
+            _pointer_move(x - done_x, y - done_y)
+            done_x, done_y = x, y
+            time.sleep(0.02)
+        time.sleep(0.35)     # past the wheel's short-click time, with a slot highlighted
+    finally:
+        _press([EMOTE_KEY], up=True)
     return True
 
 
