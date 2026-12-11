@@ -390,6 +390,13 @@ def _counting_decrypt_rtp(self, packet):
 
 PacketDecryptor.decrypt_rtp = _counting_decrypt_rtp
 
+# py-cord's receive UDP keep-alive has `delay = 5000` (meant as ms) but sleeps it in
+# seconds: one packet, then nothing for 83 minutes. While nobody talks and Ismo plays
+# nothing, the router's UDP mapping then expires (minutes) and Discord's audio no longer
+# reaches the bot: connected, but deaf, until a restart. Send it every 5 s as intended.
+from discord.voice.receive.reader import UDPKeepAlive
+UDPKeepAlive.delay = 5
+
 WATCHDOG_WINDOW_S = 2.0
 WATCHDOG_BAD_WINDOWS = 3      # ~6 s of only undecryptable audio -> rejoin
 WATCHDOG_COOLDOWN_S = 30      # don't rejoin more often than this
@@ -397,8 +404,16 @@ WATCHDOG_COOLDOWN_S = 30      # don't rejoin more often than this
 def dave_watchdog():
     """Every couple of seconds, check whether incoming audio still decrypts."""
     bad_windows, last_rejoin = 0, 0.0
+    next_health = time.monotonic() + 60
     while True:
         time.sleep(WATCHDOG_WINDOW_S)
+        if time.monotonic() > next_health:
+            next_health = time.monotonic() + 300
+            reader = getattr(current_voice_client, "_reader", None) if current_voice_client else None
+            ka = getattr(reader, "keep_alive", None) if reader else None
+            if ka is not None:
+                print(f"[DEBUG] Voice health: UDP keep-alive packets sent {ka.counter}, "
+                      f"listening {listening}")
         ok, fail = decrypt_stats["ok"], decrypt_stats["fail"]
         decrypt_stats["ok"] = decrypt_stats["fail"] = 0
         if fail:
