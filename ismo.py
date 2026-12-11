@@ -38,11 +38,11 @@ print(f"[AGENT] Playing on {PLAY_ON.upper()}" + (f" ({AGENT_URL})" if AGENT_URL 
 
 # Ismo answers an order with one of these: okay lines when the agent took it,
 # refusal lines when it couldn't (game not in front, no such post, no route...).
-ORDER_OK_LINES = ["asia_on_selvä", "ilman_muuta", "joo_ilman_muuta", "kyllä_totta_kai", "no_totta_kai",
-                  "tottakai", "selvä", "anna_mennä_vaan", "no_siitä_siitä", "täältä_tullaan", "tullaan",
-                  "viitta_päälle_ja_menoks", "nyt_me_tehdään_näin", "totta_kai_niinpä_tietysti"]
-ORDER_FAIL_LINES = ["ei_se_käy", "en_tiedä", "no_eihän_tästä_mitään_tule", "ei_mulla_oo__tässä_osaa_eikä_arpaa",
-                    "mitä_ihmettä", "ai_hitto"]
+ORDER_OK_LINES = ["asiahan_on_sitten_sille_selvä", "ilman_muuta", "joo_joo_ilman_muuta", "kyllä_tietysti_totta_kai", "no_totta_kai",
+                  "tottakai", "selvä_selvä_selvä", "no_siitä_siitä_siitä", "täältä_tullaan", "tullaan_tullaan_tullaan",
+                  "ei_muuta_ku_viitta_päälle_ja_menoks", "nyt_me_tehdään_näin", "totta_kai_niinpä_tietysti"]
+ORDER_FAIL_LINES = ["no_ei_tietenkään_se_käy", "en_tiedä", "no_eihän_tästä_mitään_tule", "eihän_mulla_oo_osaa_eikä_arpaa_tässäkään",
+                    "mitä_mitä_mitä", "ai_hitto"]
 ORDER_FAIL_PREFIXES = ("ohitettu", "ei ", "virhe", "jo siellä")
 ACK_KINDS = ("goto", "goto_place", "use_terminal", "fix_ship", "lightspeed", "load_missile", "gravity_scoop", "stand_up", "move", "turn", "jump", "record_start", "record_stop")
 _last_ack = None
@@ -292,14 +292,14 @@ GREETING_FILES = [
     "voice_lines/miten_voin_palvella.wav",
     "voice_lines/täältä_tullaan.wav",
     "voice_lines/tadaa.wav",
-    "voice_lines/täällä_tehdään_työt_niin_kun_mä_haluan.wav",
+    "voice_lines/täällä_tehdään_työt_sillä_tavalla_kun_mä_haluan.wav",
     "voice_lines/terve.wav",
-    "voice_lines/toivottavasti_en_ammu_kaksijalkasta.wav",
+    "voice_lines/toivottavasti_meikäläinen_ei_ammu_hengiltä_ketään_kaksijalkaista.wav",
     "voice_lines/uh.wav",
-    "voice_lines/viitta_päälle_ja_menoks.wav",
+    "voice_lines/ei_muuta_ku_viitta_päälle_ja_menoks.wav",
     "voice_lines/wow.wav",
     "voice_lines/lallallaa.wav",
-    "voice_lines/katos_katos.wav"
+    "voice_lines/katos_katos_katos.wav"
 ]
 
 # --- 3. AUDIO SINK (buffers each speaker, cuts utterances at pauses) ---
@@ -866,7 +866,7 @@ def ismo_turn():
         "Viestit ovat puheentunnistuksen tekstiä: komennot ovat usein lyhyitä ilman verbiä ja sanat "
         "voivat olla vähän väärin kuultuja. Esimerkiksi 'Ismo alus kuntoon' (myös väärin kuultuna "
         "'aluskunta', 'alus kunto') tarkoittaa alus kuntoon -tehtävää, 'Ismo alukseen' tarkoittaa "
-        "mene alukseen, 'Ismo ruoriin' tarkoittaa mene ruoriin.")}
+        "mene alukseen.")}
     try:
         answers = _decide("\n".join(conversation[-8:]), {"action": action_q, "reply": reply_question(ISMO),
                                                           "length": length_question(ISMO)})
