@@ -874,6 +874,7 @@ def station_key(st):
 
 
 LAUNCH = "@launch"   # hub: "any free chair that takes the crew to the ship"
+NEAREST = "@nearest"  # "Ismo istumaan": the nearest free chair, by walking distance
 
 
 TERMINAL_REACH = 1.1   # m from a terminal's screen to stand at when using it
@@ -1008,10 +1009,26 @@ def launch_chairs(sts):
     return [s for s in sts if s.get("launch") and s.get("stand")]
 
 
+def _walk_len(a, b):
+    """Walking distance on the learned map (stairs count), or straight distance x2 if no route."""
+    r = nav.path(a, b)
+    if not r:
+        return 2 * _dist(a, b) + 50
+    pts = [a] + [w["pos"] for w in r]
+    return sum(_dist(pts[i], pts[i + 1]) for i in range(len(pts) - 1))
+
+
 def find_station(key, pos=None):
     """Station dict by its exact module (or chair) id, or None. LAUNCH: the
     nearest free ship-launch chair in the hub."""
-    _, sts, _ = snapshot()
+    p, sts, _ = snapshot()
+    if key == NEAREST:
+        seated = p.get("seated") or ""
+        free = [s for s in sts if s.get("stand") and station_key(s) and s.get("free", True)
+                and station_key(s) != seated and s.get("kind") != "terminal"]
+        if not free or pos is None:
+            return free[0] if free else None
+        return min(free, key=lambda s: _walk_len(pos, s["stand"]))
     if key == LAUNCH:
         free = [s for s in launch_chairs(sts) if s.get("free", True)]
         if not free:
@@ -1137,6 +1154,9 @@ def available_actions():
     if not hub and h and h.get("jump_state", "") in JUMP_IDLE_STATES and find_station(h.get("module", "")):
         acts.append(("Lähde valonnopeuteen: istu pilotin paikalle ruoriin, käynnistä ruori, odota että "
                      "kaikki istuvat ja vedä hyppyvipua (tyhjiöhyppy / void jump)", {"kind": "lightspeed"}))
+    if not seated and (labels or launch):
+        acts.append(("Istu lähimpään vapaaseen tuoliin (\"istumaan\", \"istu alas\", \"mene istumaan\" "
+                     "ilman tiettyä paikkaa)", {"kind": "goto", "station": NEAREST}))
     for key, label in sorted(labels.items(), key=lambda kv: kv[1]):
         if key != seated:
             acts.append((f"Mene istumaan: {label}", {"kind": "goto", "station": key}))
@@ -1182,7 +1202,7 @@ class Navigator:
             return "jo siellä"
         st = find_station(key, p["pos"])
         if st is None:
-            return "ei vapaata tuolia" if key == LAUNCH else f"ei löydy asemaa '{key}'"
+            return "ei vapaata tuolia" if key in (LAUNCH, NEAREST) else f"ei löydy asemaa '{key}'"
         if p.get("seated") and p["seated"] == station_key(st):
             return "jo siellä"
         self.stop()
