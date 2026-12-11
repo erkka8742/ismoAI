@@ -113,13 +113,25 @@ def _on_telemetry(msg):
         _yaw_offset = 0.0
     if kind == "player" and msg.get("yaw") is not None:
         raw = msg["yaw"]
+        # W walks where the body / rendering camera faces. The camera controller's yaw
+        # ("yaw" from the mod) was measured ~42° off that on both PC and Mac, which bent
+        # every walk to the left (missing stairs). Seated, the view can turn on its own:
+        # keep the controller's yaw there.
+        cam_ctl = raw
+        main = msg.get("main_cam_yaw")
+        body = msg.get("body_yaw")
+        if not msg.get("seated"):
+            if main is not None and main >= 0:
+                raw = main
+            elif body is not None:
+                raw = body
+        msg["yaw_ctl"] = cam_ctl
         msg["yaw_raw"] = raw
         msg["yaw"] = _wrap(raw + _yaw_offset) % 360
-        body = msg.get("body_yaw")
-        if body is not None and not _yaw_warned and abs(_wrap(body - raw)) > 30 and not msg.get("seated"):
+        if not _yaw_warned and abs(_wrap(cam_ctl - raw)) > 30 and not msg.get("seated"):
             _yaw_warned = True
-            print(f"[AGENT] Mod: camera yaw {raw:.0f}° vs body yaw {body:.0f}° "
-                  f"(main camera {msg.get('main_cam_yaw', '?')})")
+            print(f"[AGENT] Mod: camera controller yaw {cam_ctl:.0f}° vs body {body if body is None else round(body)}° / "
+                  f"main camera {main if main is None else round(main)}°: steering by the main camera")
     with _state_lock:
         if kind == "player":
             old = player.get("pos")
@@ -483,6 +495,62 @@ CORNER_REACH = 0.45     # m: steer at the corner itself until this close, then p
 CORNER_SLOW = 2.5       # m: stop running this close before a corner
 
 
+# Spots Ismo must never walk into, per area: (centre x, y, z, radius m). Only on the
+# centre's floor (within AVOID_DY in height), so the deck above/below is unaffected.
+# Routes don't use links that cross one, and while walking he never aims through one.
+AVOID_ZONES = {
+    "PlayerShip": [
+        # Bottom deck, starboard stairs up: the flight climbs toward +x (x 4.5 -> 7) and
+        # its steps span z -2.6..0.3. Left of them (z > 0.3) is floor up to the wall: a
+        # route along the steps' left edge walked him past them into this strip (PC test).
+        (5.9, -3.85, 1.0, 0.7),
+        (6.0, -3.85, 2.2, 0.8),
+        # Further into that corner (where he was stuck on the Mac).
+        (6.1, -3.3, 3.3, 1.3),
+    ],
+}
+AVOID_DY = 1.2
+AVOID_NEAR_M = 0.7          # route links this close to a zone (beyond its radius) cost more,
+AVOID_NEAR_COST = 3.0       # so routes keep off its edge when there's room (wide stairs)
+AVOID_STEER_MARGIN = 0.5    # m: while walking, aim lines keep this much more clearance
+
+
+def _avoid_hit(ship, a, b, margin=0.0):
+    """Does the straight line a->b pass through an avoid zone of `ship` (grown by margin)?"""
+    for x, y, z, r in AVOID_ZONES.get(ship, ()):
+        if min(abs(a[1] - y), abs(b[1] - y)) < AVOID_DY and _seg_dist([x, y, z], a, b) < r + margin:
+            return True
+    return False
+
+
+def _avoid_steer(ship, pos, look, margin=AVOID_STEER_MARGIN):
+    """Aim point moved sideways off any avoid zone the line pos->look passes near:
+    pushed out from the zone's centre by as much as the line intrudes (+ margin)."""
+    look = list(look)
+    for x, y, z, r in AVOID_ZONES.get(ship, ()):
+        if abs(pos[1] - y) >= AVOID_DY:
+            continue
+        ax, az, bx, bz = pos[0], pos[2], look[0], look[2]
+        dx, dz = bx - ax, bz - az
+        L = dx * dx + dz * dz
+        t = 0.0 if L == 0 else max(0.0, min(1.0, ((x - ax) * dx + (z - az) * dz) / L))
+        cx, cz = ax + t * dx, az + t * dz          # closest point of the line to the centre
+        ox, oz = cx - x, cz - z
+        d = math.hypot(ox, oz)
+        want = r + margin
+        if d >= want:
+            continue
+        if d < 1e-3:                               # dead centre: push out sideways (left of the line)
+            n = math.hypot(dx, dz) or 1.0
+            ox, oz, d = -dz / n, dx / n, 1.0
+            push = want
+        else:
+            push = want - d
+        look[0] += ox / d * push
+        look[2] += oz / d * push
+    return look
+
+
 def route_corners(pts, seg_len):
     """Distances along the route (m) of its sharp turns. Zero-length (vertical) bits are skipped."""
     out, cum = [], 0.0
@@ -764,6 +832,10 @@ class NavGraph:
             for j, c in self.edges[i].items():
                 if (min(i, j), max(i, j)) in self.blocked:
                     continue
+                if _avoid_hit(self.ship, self.nodes[i], self.nodes[j]):
+                    continue
+                if _avoid_hit(self.ship, self.nodes[i], self.nodes[j], AVOID_NEAR_M):
+                    c *= AVOID_NEAR_COST
                 nd = d + c
                 if nd < dist.get(j, 1e18):
                     dist[j], prev[j] = nd, i
@@ -2108,6 +2180,8 @@ class Navigator:
             near_corner = any(0 < c - prog < CORNER_SLOW for c in corners)
             fast = run and remaining > 4 and not near_corner
             look = point_at(corner_limited(min(total, prog + (LOOKAHEAD_RUN if fast else LOOKAHEAD)), prog, corners))
+            # Never aim through (or near) an avoid zone: bend the aim point off it.
+            look = _avoid_steer(nav.ship, p["pos"], look)
             err = aim_err(p, look)
             _dbg("follow", p, seg=idx, prog=prog, rem=remaining, err=err, walking=walking,
                  yaw_raw=p.get("yaw_raw"), yaw_offset=_yaw_offset)
