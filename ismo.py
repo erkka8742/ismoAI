@@ -1533,6 +1533,55 @@ async def on_ready():
             agent.start()
         except OSError as e:
             print(f"[AGENT] Not started, port busy: {e}")
+    await auto_join()
+
+
+# Ismo joins a call on his own: at startup, and when someone enters voice while
+# he's out. AUTO_JOIN=0 in .env leaves it to /join. After /leave he stays out
+# until /join.
+AUTO_JOIN = os.environ.get("AUTO_JOIN", "1") != "0"
+_auto_join_off = False
+_auto_join_lock = asyncio.Lock()
+
+
+def _busiest_voice_channel():
+    best, best_n = None, 0
+    for guild in bot.guilds:
+        for ch in guild.voice_channels:
+            # voice_states is filled even without the members intent (ch.members isn't)
+            n = sum(1 for uid in ch.voice_states if uid != bot.user.id)
+            if n > best_n:
+                best, best_n = ch, n
+    return best
+
+
+async def auto_join(channel=None):
+    if not AUTO_JOIN or _auto_join_off:
+        return
+    async with _auto_join_lock:
+        vc = current_voice_client
+        if vc is not None and vc.is_connected():
+            return
+        channel = channel or _busiest_voice_channel()
+        if channel is None:
+            print("[DEBUG] Auto-join: nobody in voice, waiting")
+            return
+        print(f"[DEBUG] Auto-join: '{channel.name}'")
+        error = await connect_and_listen(channel)
+        if error:
+            print(f"[DEBUG] Auto-join failed: {error}")
+        elif GREETING_FILES:
+            greeting_file = random.choice(GREETING_FILES)
+            if os.path.exists(greeting_file):
+                queue_audio(greeting_file)
+
+
+@bot.event
+async def on_voice_state_update(member, before, after):
+    if member.bot or after.channel is None or before.channel == after.channel:
+        return
+    await auto_join(after.channel)
+
 
 async def drop_stale_voice(guild):
     """Disconnects and forgets any voice client still registered for the guild."""
@@ -1643,6 +1692,8 @@ async def rejoin_voice():
 
 @bot.command()
 async def join(ctx):
+    global _auto_join_off
+    _auto_join_off = False
     if ctx.author.voice:
         # Ack the interaction immediately so Discord doesn't time it out.
         # The voice handshake can take >3s; without this Discord shows
@@ -1665,7 +1716,8 @@ async def join(ctx):
 
 @bot.command()
 async def leave(ctx):
-    global current_voice_client, listening
+    global current_voice_client, listening, _auto_join_off
+    _auto_join_off = True
     if ctx.voice_client:
         if banter_on:
             stop_banter()
