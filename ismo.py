@@ -1204,7 +1204,8 @@ def download_audio(video_id):
 
 # --- 6c. VOID CREW LINK ---
 # The IsmoLink BepInEx mod (voidcrew_mod/) POSTs game events as JSON to
-# 127.0.0.1:GAME_PORT/event. Ismo reacts to the interesting ones with a voice
+# GAME_PORT/event: from the Mac with PLAY_ON=mac, from this PC with PLAY_ON=pc
+# (see game_event_source). Ismo reacts to the interesting ones with a voice
 # line, and the latest game state goes to the song agent ("soita ...").
 GAME_PORT = int(os.environ.get("GAME_PORT", "8765"))
 GAME_REACT_GAP_S = 12          # min seconds between any two game reactions
@@ -1455,16 +1456,47 @@ def game_context():
         text += " Viimeisimmät tapahtumat: " + " ".join(game_events)
     return text
 
+def game_event_source():
+    """(bind address, allowed sender IPs) for the Void Crew link.
+
+    The events come from the game Ismo plays in: with PLAY_ON=mac that's the
+    Mac's IsmoLink mod (its Url pointing at this PC), so the bot listens on the
+    network but takes events only from the Mac's address (AGENT_URL's host).
+    This PC's own mod is turned away then, so its game doesn't drive Ismo.
+    With PLAY_ON=pc: localhost only, as before.
+    """
+    if not AGENT_URL:
+        return "127.0.0.1", {"127.0.0.1"}
+    import socket
+    from urllib.parse import urlparse
+    host = urlparse(AGENT_URL).hostname or ""
+    try:
+        mac_ip = socket.gethostbyname(host)
+    except OSError as e:
+        print(f"[DEBUG] Can't resolve the Mac ({host}) for game events: {e}")
+        mac_ip = host
+    return os.environ.get("GAME_BIND", "0.0.0.0"), {mac_ip}
+
 def start_game_server():
-    """Localhost-only HTTP endpoint for the Void Crew mod (started once)."""
+    """HTTP endpoint for the Void Crew mod's game events (started once)."""
     global _game_server_started
     if _game_server_started:
         return
     _game_server_started = True
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    bind, allowed = game_event_source()
+    refused = set()   # senders already logged as refused
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            sender = self.client_address[0]
+            if sender not in allowed:
+                if sender not in refused:
+                    refused.add(sender)
+                    print(f"[DEBUG] Ignoring game events from {sender} (Ismo plays on {PLAY_ON.upper()})")
+                self.send_response(403)
+                self.end_headers()
+                return
             try:
                 n = int(self.headers.get("Content-Length") or 0)
                 ev = json.loads(self.rfile.read(n).decode("utf-8"))
@@ -1479,12 +1511,12 @@ def start_game_server():
             pass   # no access log spam
 
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", GAME_PORT), Handler)
+        server = ThreadingHTTPServer((bind, GAME_PORT), Handler)
     except OSError as e:
         print(f"[DEBUG] Void Crew link disabled, port {GAME_PORT} busy: {e}")
         return
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"[DEBUG] Void Crew link listening on 127.0.0.1:{GAME_PORT}")
+    print(f"[DEBUG] Void Crew link listening on {bind}:{GAME_PORT}, events from {', '.join(sorted(allowed))}")
 
 # --- 7. DISCORD EVENTS ---
 @bot.event

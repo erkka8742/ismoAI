@@ -30,11 +30,13 @@ Windows PC                         Mac
 6. Copy `voidcrew_mod/release/IsmoLink.dll` from this repo into `BepInEx/plugins/`.
 7. Start the game once more, quit, then edit `BepInEx/config/ismo.voidcrew.link.cfg`:
    ```ini
-   Url =
+   Url = http://192.168.32.64:8765/event
    AgentUrl = http://127.0.0.1:8766/telemetry
    ```
-   `Url` empty: the Windows PC's mod already reports ship events to the bot; two
-   reports would make Ismo say things twice.
+   `Url` is the Windows PC's local address (the bot): Ismo reacts to, and picks
+   music for, the game he plays in. With `PLAY_ON=mac` the bot takes game events only
+   from the Mac (the host in `AGENT_URL`) and ignores the Windows PC's own mod, so
+   nothing is said twice. Find the PC's address with `ipconfig` (IPv4 Address).
 
 Check: `BepInEx/LogOutput.log` has the line `Ismo Link loaded`.
 
@@ -94,6 +96,17 @@ AGENT_TOKEN=pick-a-long-random-password
 ```
 
 (the Mac's local address, same token as on the Mac) and restart the bot.
+
+The Mac's mod sends game events to the bot on port 8765, so Windows Firewall must let
+them in. In an **administrator** PowerShell on the Windows PC (only the Mac's address
+is allowed):
+
+```powershell
+New-NetFirewallRule -DisplayName "Ismo game events from Mac" -Direction Inbound -Protocol TCP -LocalPort 8765 -RemoteAddress 192.168.32.204 -Action Allow -Profile Any
+```
+
+At startup the bot prints `Void Crew link listening on 0.0.0.0:8765, events from
+192.168.32.204`, and `Void Crew mod connected` once the Mac's game sends its first event.
 
 The router can hand the Mac a new address later. To keep it fixed, reserve the
 Mac's address in the router's DHCP settings.
