@@ -194,14 +194,14 @@ transcription_queue = queue.Queue()   # carries final transcript strings
 listening = False   # True while in voice; the sink drops audio otherwise
 
 # --- 2. CLIENTS ---
-# OpenRouter Decisions API (Jev by TypeSafe). This model
+# OpenRouter Decisions API (LiquidAI d1.3-ultra). This model
 # doesn't generate text: it scores a fixed list of options, so we hand it the
 # voice lines as options and play the most probable one(s).
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY")
 if not OPENROUTER_API_KEY:
     sys.exit("OPENROUTER_API_KEY not set (add it to .env or the environment).")
-# "~typesafe/jev-latest" always points at the newest Jev release.
-DECISION_MODEL = os.environ.get("DECISION_MODEL", "~typesafe/jev-latest")
+# d1.3-ultra beat Jev 1.14 on Finnish line picks at half the cost (Dec 2026 benchmark).
+DECISION_MODEL = os.environ.get("DECISION_MODEL", "liquid/d1.3-ultra")
 DECISION_URL = "https://openrouter.ai/api/alpha/decisions"
 DECISION_MAX_LINES = 2        # play at most this many lines per reply
 DECISION_MAX_OPTIONS = 255    # API limit per choice question; more lines -> random subset
@@ -209,7 +209,7 @@ DECISION_EXTRA_MIN_P = 0.25   # a 2nd line must be at least this probable
 
 # Speech-to-text, also through OpenRouter. Synchronous: the sink cuts
 # utterances itself (see StreamSink) and sends each one as a WAV clip.
-TRANSCRIBE_MODEL = os.environ.get("TRANSCRIBE_MODEL", "openai/gpt-transcribe")
+TRANSCRIBE_MODEL = os.environ.get("TRANSCRIBE_MODEL", "microsoft/mai-transcribe-2.5")
 TRANSCRIBE_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
 TRANSCRIBE_LANGUAGE = "fi"
 # Biases toward the names and Ismo's game commands (short commands are easily misheard,
@@ -903,7 +903,8 @@ def play_now(items):
 # --- 6b. MUSIC ("soita ...") ---
 # A small agent loop: SONG_MODEL gets search_youtube and play tools, searches
 # as many times as it likes (up to SONG_AGENT_MAX_STEPS turns) and picks the
-# video that best fits what the user most likely wants.
+# video that best fits what the user most likely wants. It chooses as Ismo
+# (his persona and taste), so vague requests get songs Ismo would pick.
 CONFIRM_QUESTION = (
     "Käyttäjä pyysi juuri soittamaan musiikkia. Mikä Ismon repliikki sopii "
     "parhaiten kuittaukseksi, että hän laittaa biisin soimaan?"
@@ -992,16 +993,26 @@ SONG_TOOLS = [
 def song_agent(request_text):
     """Runs the tool loop; returns (video_id, why)."""
     system = (
-        "You are the DJ of a Finnish Discord voice-chat bot. The user asked out loud for "
-        "music; the text comes from Finnish speech recognition, so names and lyrics may be "
-        "misspelled or misheard. Work out what they most likely want to hear: fix misheard "
-        "names, recognise songs from lyric fragments or descriptions, use the conversation "
-        "and what has already been played as context, and for vague requests (a mood, a "
-        "genre, 'something good', just an artist) choose a fitting, well-known song yourself. "
-        "Use search_youtube to look at what is actually available, search again if the "
-        "results are wrong, and prefer the official audio/music video or a clean upload of a "
-        "normal song length; avoid hour-long mixes, live versions, covers, reactions and "
-        "nightcore unless that is what was asked for. Then call play with the best video. "
+        "You are Ismo Laitela, choosing music in a Finnish Discord voice chat. Your persona:\n"
+        f"{ISMO.persona}\n\n"
+        "Pick songs the way Ismo would. When someone names a specific song or artist, play "
+        "what they asked for: Ismo knows the customer gets what they pay for. But whenever "
+        "the request leaves room (a mood, a genre, 'something good', 'jotain', just an "
+        "artist, or a game situation), choose by Ismo's own taste, not by generic popularity "
+        "charts: a forty-something Helsinki shop owner who loves Finnish iskelmä, schlager, "
+        "suomirock, tango and old-school Finnish hits, big emotional ballads, songs about "
+        "money, luck, love and hard times, and the odd 80s/90s classic; gambling, toughness "
+        "and heartbreak themes suit him. Prefer Finnish artists when it fits. Search YouTube "
+        "with the queries Ismo would think of (e.g. a Finnish artist or song name), not with "
+        "the vague request copied word for word.\n\n"
+        "The request comes from Finnish speech recognition, so names and lyrics may be "
+        "misspelled or misheard: fix misheard names, recognise songs from lyric fragments or "
+        "descriptions, and use the conversation and what has already been played as context "
+        "(don't repeat songs). Use search_youtube to look at what is actually available, "
+        "search again if the results are wrong, and prefer the official audio/music video or "
+        "a clean upload of a normal song length; avoid hour-long mixes, live versions, "
+        "covers, reactions and nightcore unless that is what was asked for. Then call play "
+        "with the best video; write 'why' in Ismo's voice, in Finnish. "
         "Be quick: usually one or two searches are enough."
     )
     context = "\n".join(conversation[-8:])
