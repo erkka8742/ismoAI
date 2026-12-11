@@ -1117,7 +1117,7 @@ class Navigator:
         gi.stop()
         self._cancel.clear()
         run = NAV_RUN if run is None else run
-        self._thread = threading.Thread(target=self._run, args=(st, run), daemon=True)
+        self._thread = threading.Thread(target=self._task, args=(self._run, st, run), daemon=True)
         self._thread.start()
         return f"menossa: {st.get('module') or st.get('chair')}"
 
@@ -1198,7 +1198,7 @@ class Navigator:
         gi.stop()
         self._cancel.clear()
         run = NAV_RUN if run is None else run
-        self._thread = threading.Thread(target=self._run_place, args=(name, place, run), daemon=True)
+        self._thread = threading.Thread(target=self._task, args=(self._run_place, name, place, run), daemon=True)
         self._thread.start()
         return f"menossa: {name}"
 
@@ -1276,7 +1276,7 @@ class Navigator:
         gi.stop()
         self._cancel.clear()
         run = NAV_RUN if run is None else run
-        self._thread = threading.Thread(target=self._run_terminal, args=(term, run), daemon=True)
+        self._thread = threading.Thread(target=self._task, args=(self._run_terminal, term, run), daemon=True)
         self._thread.start()
         return f"menossa: {term['chair']}"
 
@@ -1313,7 +1313,7 @@ class Navigator:
         gi.stop()
         self._cancel.clear()
         run = NAV_RUN if run is None else run
-        self._thread = threading.Thread(target=self._run_fix_ship, args=(run,), daemon=True)
+        self._thread = threading.Thread(target=self._task, args=(self._run_fix_ship, run), daemon=True)
         self._thread.start()
         return "menossa: homunculus keskustietokoneeseen"
 
@@ -1336,7 +1336,7 @@ class Navigator:
         gi.stop()
         self._cancel.clear()
         run = NAV_RUN if run is None else run
-        self._thread = threading.Thread(target=self._run_load_missile, args=(run,), daemon=True)
+        self._thread = threading.Thread(target=self._task, args=(self._run_load_missile, run), daemon=True)
         self._thread.start()
         return "menossa: ohjus laukaisimeen"
 
@@ -1407,7 +1407,7 @@ class Navigator:
         gi.stop()
         self._cancel.clear()
         run = NAV_RUN if run is None else run
-        self._thread = threading.Thread(target=self._run_gravity_scoop, args=(on, run), daemon=True)
+        self._thread = threading.Thread(target=self._task, args=(self._run_gravity_scoop, on, run), daemon=True)
         self._thread.start()
         return "menossa: imu " + ("päälle" if on else "pois")
 
@@ -1468,7 +1468,7 @@ class Navigator:
         gi.stop()
         self._cancel.clear()
         run = NAV_RUN if run is None else run
-        self._thread = threading.Thread(target=self._run_lightspeed, args=(st, run), daemon=True)
+        self._thread = threading.Thread(target=self._task, args=(self._run_lightspeed, st, run), daemon=True)
         self._thread.start()
         return "menossa: valonnopeuteen"
 
@@ -2309,6 +2309,40 @@ class Navigator:
         finally:
             gi.key_up(key)
 
+    def _leave_terminal(self):
+        """Closes whatever in-game screen is open (a terminal, the replicator, the astral
+        map...: the mod reports them all as terminal_open). The interact key leaves one."""
+        if not snapshot()[0].get("terminal_open"):
+            return True
+        key = calib.get("interact_key", "e")
+        for _ in range(2):
+            gi.key_down(key); time.sleep(0.1); gi.key_up(key)
+            end = time.monotonic() + 2.0
+            while time.monotonic() < end:
+                if not snapshot()[0].get("terminal_open"):
+                    print("[AGENT] Left the terminal for the new task")
+                    time.sleep(0.3)
+                    return True
+                time.sleep(0.1)
+        print("[AGENT] Couldn't leave the terminal")
+        return False
+
+    def _free(self, stand=True):
+        """Gets out of a terminal and (stand=True) a chair, so a new task can start."""
+        self._leave_terminal()
+        if stand and snapshot()[0].get("seated"):
+            self._stand_up()
+
+    def _task(self, fn, *args):
+        """Thread body of every task: out of any open screen first, then the task.
+        (Chairs are left by each task itself: some, like the jump, use the one he's in.)"""
+        try:
+            self._leave_terminal()
+        except Exception as e:
+            print(f"[AGENT] Leaving the terminal failed: {e}")
+        if not self._cancelled():
+            fn(*args)
+
     def _stand_up(self):
         key = calib.get("interact_key", "e")
         for _ in range(2):
@@ -2367,6 +2401,18 @@ def handle_command(cmd):
         navigator.stop()
     elif navigator.busy():
         navigator.stop()      # a manual move overrides navigation
+    p = snapshot()[0]
+    if kind != "stop" and (p.get("terminal_open") or p.get("seated")):
+        # At a terminal or in a chair: get out first, then do the move.
+        def free_then_move():
+            try:
+                navigator._free()
+            except Exception as e:
+                print(f"[AGENT] Getting free failed: {e}")
+                return
+            print(f"[AGENT] {gi.run(cmd)}")
+        threading.Thread(target=free_then_move, daemon=True).start()
+        return "lähtee ensin pois päätteeltä/tuolista"
     return gi.run(cmd)
 
 
