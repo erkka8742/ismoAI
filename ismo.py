@@ -215,7 +215,8 @@ TRANSCRIBE_LANGUAGE = "fi"
 # Biases toward the names and Ismo's game commands (short commands are easily misheard,
 # e.g. "Ismo alus kuntoon" came out as "Ismo, aluskunta.").
 TRANSCRIBE_PROMPT = ("Keskustelu Ismo Laitelan ja Seppo Taalasmaan kanssa. Ismo alus kuntoon. "
-                     "Ismo alukseen. Ismo valonnopeuteen. Ismo lataa ohjuksia. Ismo ruoriin. Ismo laita imu päälle. Ismo laita imu pois.")
+                     "Ismo alukseen. Ismo valonnopeuteen. Ismo lataa ohjuksia. Ismo ruoriin. Ismo laita imu päälle. Ismo laita imu pois. "
+                     "Ismo skippaa. Ismo skip.")
 ENDPOINT_S = 0.8      # this long without packets from a user = they stopped talking
                       # (may cut sentences at breathing pauses; 1.5 avoided that but felt slow)
 MIN_SPEECH_S = 0.3    # shorter clips are noise, not worth transcribing
@@ -233,8 +234,10 @@ soita_wait_until = 0.0
 # ("lopeta ohjuksesta") and cut songs off by accident.
 SONG_STOP_WORDS = ("stop", "stoppi", "stoppaa", "seis", "hiljaa")
 # "Ismo skip": drop the current song and play another one right away.
-# Speech recognition writes it many ways ("skip", "skippaa", "skipataan", "skippi").
-SONG_SKIP = re.compile(r"\b(?:skip\w*|skippi\w*|seuraava (?:biisi|kappale)|vaihda (?:biisi\w*|kappale\w*)|next)\b")
+# Speech recognition writes it many ways ("skip", "skippaa", "skipataan", "skippi"),
+# and over music "skippaa" can lose its s ("Ismos kippaa", "kippaa"); not "kippis".
+SONG_SKIP = re.compile(r"(?:\b|(?<=ismo)|(?<=isma))(?:skip\w*|kipp?aa\w*|kipataan|seuraava (?:biisi|kappale)|"
+                       r"vaihda (?:biisi\w*|kappale\w*)|next)\b")
 # Output cap per agent call. OpenRouter reserves each in-flight request's
 # worst-case cost against the balance; uncapped GPT-6 calls reserved so much
 # that transcriptions running at the same time got 402 (in_flight_budget_exhausted).
