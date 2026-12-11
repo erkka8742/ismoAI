@@ -232,6 +232,9 @@ soita_wait_until = 0.0
 # Stop a song that's playing. Not "lopeta": it comes up in normal talk
 # ("lopeta ohjuksesta") and cut songs off by accident.
 SONG_STOP_WORDS = ("stop", "stoppi", "stoppaa", "seis", "hiljaa")
+# "Ismo skip": drop the current song and play another one right away.
+# Speech recognition writes it many ways ("skip", "skippaa", "skipataan", "skippi").
+SONG_SKIP = re.compile(r"\b(?:skip\w*|skippi\w*|seuraava (?:biisi|kappale)|vaihda (?:biisi\w*|kappale\w*)|next)\b")
 # Output cap per agent call. OpenRouter reserves each in-flight request's
 # worst-case cost against the balance; uncapped GPT-6 calls reserved so much
 # that transcriptions running at the same time got 402 (in_flight_budget_exhausted).
@@ -515,6 +518,12 @@ def handle_transcript(full_text):
             stop_song()
         return
 
+    # --- "Ismo skip": stop this song and play another one that fits the same request ---
+    if ismo_at is not None and SONG_SKIP.search(text_clean):
+        conversation.append(f"Käyttäjä: {full_text}")
+        skip_song()
+        return
+
     # --- Music: "soita <song>" plays it from YouTube; "seis"/"lopeta"/"hiljaa" stops it ---
     global soita_wait_until
     song_request_text = None
@@ -536,6 +545,7 @@ def handle_transcript(full_text):
         return
     if (song_playing or song_pending) and any(w in text_clean.split() for w in SONG_STOP_WORDS):
         stop_song()
+        auto_dj_pause()   # they wanted quiet: don't start the next auto song right away
         if "hiljaa" not in text_clean:
             return
 
@@ -917,17 +927,20 @@ SONG_DIR = os.path.join(tempfile.gettempdir(), "ismo_songs")
 song_request = 0      # bumps per request/stop, so a stale agent result is dropped
 song_pending = False  # an agent is still working on a request
 song_history = []     # titles played this session, for the agent's sense of taste
+song_last_request = None   # what was asked for the latest song (so "skip" can find another)
 
-def play_song_request(request_text, auto=False):
+def play_song_request(request_text, auto=False, origin=None):
     """Own thread: confirm, run the agent, download, then comment + play.
 
     auto=True is the auto-DJ (nobody asked), so Ismo skips the "okay!" line
-    and only comments when the song starts.
+    and only comments when the song starts. origin is the original request
+    when this one replaces a skipped song, so repeated skips stay on topic.
     """
-    global song_request, song_pending
+    global song_request, song_pending, song_last_request
     song_request += 1
     my_req = song_request
     song_pending = True
+    song_last_request = origin or request_text
     try:
         confirm = None if auto else line_path(ISMO, CONFIRM_QUESTION)
         if confirm and bot.loop and bot.loop.is_running():
@@ -972,6 +985,26 @@ def stop_song():
     song_request += 1
     song_pending = False
     cut_audio()
+
+def skip_song():
+    """Stops the current song (or the one being looked up) and starts another.
+
+    The new one fits the same request as the skipped one: a skipped battle
+    song gets another battle song, a skipped "jotain surullista" another sad one.
+    """
+    skipped = (current_song or {}).get("title") if song_playing else None
+    original = song_last_request
+    if song_playing or song_pending:
+        stop_song()
+    if original:
+        why = f"Edellinen kappale ({skipped}) skipattiin" if skipped else "Edellinen valinta skipattiin"
+        request = (f"{why}, eli se ei kelvannut. Soita heti jokin toinen kappale, joka sopii "
+                   f"alkuperäiseen pyyntöön, mutta ei samaa kappaletta. Alkuperäinen pyyntö: {original}")
+    else:
+        request = original = "Soita jotain hyvää."   # nothing played yet: Ismo picks
+    print(f"[DEBUG] Skip: {skipped or '(nothing playing)'} -> new song")
+    threading.Thread(target=play_song_request, args=(request,), kwargs={"origin": original},
+                     daemon=True).start()
 
 SONG_TOOLS = [
     {"type": "function", "function": {
@@ -1120,20 +1153,30 @@ GAME_URGENT = {"ship_destroyed", "player_died"}   # skip the shared gap
 GAME_SILENT = {"ship_alert", "ship_log", "hull_low", "hull_breach", "shield_down", "shield_up"}
 GAME_STATE_FRESH_S = 30        # older snapshots mean the game isn't running
 
-# Auto-DJ: the bot starts fitting music by itself at big game moments (a boss
-# fight, a heavy battle, a long void jump), at most once per AUTO_DJ_GAP_S.
+# Auto-DJ: the bot starts fitting music by itself during gameplay: at game
+# moments (boss fight, battle, void jump, new mission or sector), and as
+# background music when the game has been quiet for AUTO_DJ_IDLE_S.
+# Gaps count from when music last stopped, not from when it started.
 # Never over another song; "stop" works as usual. AUTO_DJ=0 in .env turns it off.
 AUTO_DJ = os.environ.get("AUTO_DJ", "1") != "0"
-AUTO_DJ_GAP_S = 15 * 60
-AUTO_DJ_BATTLE_SIGNALS = 3     # this many combat signals...
-AUTO_DJ_BATTLE_WINDOW_S = 60   # ...within this window = a heavy battle
-AUTO_DJ_JUMP_DELAY_S = 20      # still in a stable void jump after this long = a long jump
+AUTO_DJ_GAP_S = int(os.environ.get("AUTO_DJ_GAP_S", 2 * 60))    # silence needed before a moment's song
+AUTO_DJ_IDLE_S = int(os.environ.get("AUTO_DJ_IDLE_S", 4 * 60))  # silence before background music (0 = never)
+AUTO_DJ_AFTER_STOP_S = 10 * 60  # after someone says "stop", leave the music off this long
+AUTO_DJ_BATTLE_SIGNALS = 2     # this many combat signals...
+AUTO_DJ_BATTLE_WINDOW_S = 90   # ...within this window = a battle
+AUTO_DJ_JUMP_DELAY_S = 10      # still in a stable void jump after this long = a long jump
 AUTO_DJ_REQUESTS = {
     "boss": "Soita eeppistä, intensiivistä taistelumusiikkia: pelissä alkoi juuri pomotaistelu.",
-    "battle": "Soita energistä taistelumusiikkia: pelissä on käynnissä kova avaruustaistelu.",
+    "battle": "Soita energistä taistelumusiikkia: pelissä on käynnissä avaruustaistelu.",
     "jump": "Soita jotain tunnelmallista, avaruudellista matkamusiikkia: alus on pitkällä tyhjiöhypyllä.",
+    "mission": "Soita jotain tsemppaavaa, vauhdikasta musiikkia: pelissä alkoi juuri uusi tehtävä.",
+    "sector": "Soita jotain seikkailuhenkistä musiikkia: alus saapui juuri uuteen avaruuden sektoriin.",
+    "explore": "Soita jotain sopivaa taustamusiikkia: pelaajat lentävät aluksella ja tutkivat avaruutta.",
+    "hub": "Soita rentoa taustamusiikkia: pelaajat ovat pelin aulassa valmistautumassa seuraavaan lentoon.",
 }
-_auto_dj_last = -AUTO_DJ_GAP_S
+_auto_dj_lock = threading.Lock()
+_music_quiet_since = time.monotonic()   # when music last stopped (or bot start)
+_auto_dj_paused_until = 0.0             # set by "stop", so the DJ doesn't restart right away
 _combat_signals = collections.deque()
 _jump_started_at = None
 
@@ -1143,6 +1186,10 @@ def auto_dj_check(ev):
     t, now = ev.get("type"), time.monotonic()
     if t == "boss_phase":
         maybe_auto_music("boss")
+    if t == "objective" and ev.get("state") == "Started":
+        maybe_auto_music("mission")
+    if t == "sector_entered":
+        maybe_auto_music("sector")
     combat = (t in ("enemy_killed", "hull_breach", "hull_low", "player_died", "shield_down")
               or (t == "ship_alert" and ev.get("priority") in ("Critical", "Important"))
               or (t == "ship_log" and ev.get("log_type") in ("Death", "Destruction")))
@@ -1163,18 +1210,50 @@ def _auto_dj_jump_check(started):
     if _jump_started_at == started:   # still in the same jump
         maybe_auto_music("jump")
 
-def maybe_auto_music(kind):
-    global _auto_dj_last
-    now = time.monotonic()
-    if not AUTO_DJ or not listening or song_playing or song_pending or banter_on:
+def maybe_auto_music(kind, gap_s=None):
+    """Starts a song for this game moment if music has been off for gap_s."""
+    global _music_quiet_since
+    gap_s = AUTO_DJ_GAP_S if gap_s is None else gap_s
+    with _auto_dj_lock:
+        now = time.monotonic()
+        if not AUTO_DJ or not listening or song_playing or song_pending or banter_on:
+            return
+        if now < _auto_dj_paused_until or now - _music_quiet_since < gap_s:
+            return
+        _music_quiet_since = now   # the quiet period ends; auto_dj_loop keeps it current while playing
+        print(f"[DJ] Auto music for: {kind}")
+        conversation.append(f"Peli: {AUTO_DJ_REQUESTS[kind]}")
+        threading.Thread(target=play_song_request, args=(AUTO_DJ_REQUESTS[kind],),
+                         kwargs={"auto": True}, daemon=True).start()
+
+def auto_dj_pause():
+    """Someone asked for the music to stop: no auto songs for a while."""
+    global _auto_dj_paused_until
+    _auto_dj_paused_until = time.monotonic() + AUTO_DJ_AFTER_STOP_S
+
+_auto_dj_loop_started = False
+
+def auto_dj_loop():
+    """Tracks when music last stopped, and plays background music in a quiet game."""
+    global _music_quiet_since, _auto_dj_loop_started
+    if _auto_dj_loop_started:   # on_ready runs again after a reconnect
         return
-    if now - _auto_dj_last < AUTO_DJ_GAP_S:
-        return
-    _auto_dj_last = now
-    print(f"[DJ] Auto music for: {kind}")
-    conversation.append(f"Peli: {AUTO_DJ_REQUESTS[kind]}")
-    threading.Thread(target=play_song_request, args=(AUTO_DJ_REQUESTS[kind],),
-                     kwargs={"auto": True}, daemon=True).start()
+    _auto_dj_loop_started = True
+    while True:
+        time.sleep(10)
+        now = time.monotonic()
+        if song_playing or song_pending:
+            _music_quiet_since = now
+            continue
+        fresh = game_state and now - game_state.get("_at", 0) <= GAME_STATE_FRESH_S
+        if AUTO_DJ_IDLE_S and fresh and game_state.get("in_session", True):
+            if game_state.get("in_hub"):
+                kind = "hub"
+            elif VOID_JUMP_FI.get(game_state.get("void_jump", "")):
+                kind = "jump"
+            else:
+                kind = "explore"
+            maybe_auto_music(kind, gap_s=AUTO_DJ_IDLE_S)
 
 DEATH_CAUSES_FI = {
     "Asphyxiation": "tukehtui", "Collision": "törmäys", "Electrocution": "sähköisku",
@@ -1351,6 +1430,7 @@ async def on_ready():
     threading.Thread(target=process_audio, daemon=True).start()
     threading.Thread(target=dave_watchdog, daemon=True).start()
     threading.Thread(target=banter_loop, daemon=True).start()
+    threading.Thread(target=auto_dj_loop, daemon=True).start()
     start_game_server()
     if not AGENT_URL:
         try:
