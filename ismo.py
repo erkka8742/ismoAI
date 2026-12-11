@@ -1534,16 +1534,50 @@ async def on_ready():
         except OSError as e:
             print(f"[AGENT] Not started, port busy: {e}")
 
+async def drop_stale_voice(guild):
+    """Disconnects and forgets any voice client still registered for the guild."""
+    old = guild.voice_client
+    if old is None:
+        return
+    print("[DEBUG] Dropping the old voice connection first...")
+    try:
+        old.stop_recording()
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(old.disconnect(force=True), 8.0)
+    except Exception as e:
+        print(f"[DEBUG] Old voice disconnect: {type(e).__name__}: {e}")
+    for _ in range(25):
+        if guild.voice_client is None:
+            return
+        await asyncio.sleep(0.2)
+    try:
+        old.cleanup()        # still registered: remove it by hand
+    except Exception as e:
+        print(f"[DEBUG] Old voice cleanup: {type(e).__name__}: {e}")
+    print(f"[DEBUG] Old voice connection {'gone' if guild.voice_client is None else 'STILL registered'}")
+
+
 async def connect_and_listen(channel):
     """Joins the voice channel and starts the sink. Returns an error message, or None."""
     global current_voice_client, listening
     print(f"[DEBUG] Connecting to voice '{channel.name}' (id={channel.id}) in guild '{channel.guild.name}'...")
-    try:
-        current_voice_client = await channel.connect(timeout=30.0, reconnect=True)
-    except Exception as e:
-        print(f"[DEBUG] channel.connect() FAILED: {type(e).__name__}: {e}")
-        import traceback; traceback.print_exc()
-        return "En paassyt voiceen (connect failed)"
+    for attempt in range(2):
+        # A half-dead old connection still registered for this guild makes
+        # connect() fail with "Already connected": clear it out first.
+        await drop_stale_voice(channel.guild)
+        try:
+            current_voice_client = await channel.connect(timeout=30.0, reconnect=True)
+            break
+        except discord.ClientException as e:
+            print(f"[DEBUG] channel.connect() FAILED: {e} (attempt {attempt + 1})")
+            if attempt:
+                return "En paassyt voiceen (connect failed)"
+        except Exception as e:
+            print(f"[DEBUG] channel.connect() FAILED: {type(e).__name__}: {e}")
+            import traceback; traceback.print_exc()
+            return "En paassyt voiceen (connect failed)"
 
     # Poll until the handshake (session description / secret key) actually
     # completes — is_connected() is often False right after connect() returns.
